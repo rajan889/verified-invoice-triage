@@ -1,15 +1,15 @@
 # Verified Invoice Triage Agent
 
-A **\$0 stack** invoice triage system built with Python, Google Gemini structured extraction, and deterministic Python verification.
+A **\$0 stack** invoice triage system built with Python, Google Gemini structured extraction, deterministic Python verification, and a local SQLite audit log with Human-in-the-Loop (HITL) review.
 
 ---
 
 ## Project Overview
 
-The **Verified Invoice Triage Agent** processes raw, messy vendor invoice text (synthetic/fake test data) and outputs a single auditable triage decision: `AUTO_APPROVE`, `NEEDS_HUMAN_REVIEW`, or `REJECT`, along with clear human-readable reasons.
+The **Verified Invoice Triage Agent** processes raw, messy vendor invoice text (synthetic/fake test data) and outputs a single auditable triage decision: `AUTO_APPROVE`, `PENDING_HUMAN_REVIEW`, `HUMAN_APPROVED`, `HUMAN_REJECTED`, or `REJECT`, along with clear human-readable reasons and end-to-end latency tracking (`latency_ms`).
 
 - **AI handles extraction only** (with strict Pydantic schemas and `null` for missing fields).
-- **Deterministic Python code handles all business rules, math checks, and final decisions**—the LLM never approves or rejects an invoice.
+- **Deterministic Python code handles all business rules, math checks, duplicate detection, and final decisions**—the LLM never approves or rejects an invoice.
 
 ---
 
@@ -17,28 +17,24 @@ The **Verified Invoice Triage Agent** processes raw, messy vendor invoice text (
 
 Strict separation of concerns across modules:
 
-- [`SPEC.md`](SPEC.md): Plain-English specification of the schema, rules, and architecture.
-- [`extractor.py`](extractor.py): Uses the official `google-genai` SDK with Pydantic Structured Outputs (`InvoiceExtraction`, `LineItem`) and automatic free-tier model fallback (`gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemini-4-hydrogen`).
-- [`verifier.py`](verifier.py): Pure deterministic Python verification (zero AI calls) checking required identity fields, prompt-injection flags, line-item and total math (`0.01` rounding tolerance), and the `1000.00` human-review threshold.
-- [`main.py`](main.py): CLI entrypoint connecting `extractor.py` -> `verifier.py`.
-- [`eval.py`](eval.py) & [`test_cases.json`](test_cases.json): Sequential evaluation harness across 15 synthetic test cases with 4-second rate-limit pauses.
-- [`test_verifier.py`](test_verifier.py): Unit tests for deterministic verification rules.
+- [`SPEC.md`](SPEC.md): Plain-English specification of Day 1 & Day 2 schemas, rules, and architecture.
+- [`extractor.py`](extractor.py): Uses the official `google-genai` SDK with Pydantic Structured Outputs (`InvoiceExtraction`, `LineItem`), automatic free-tier model fallback (`gemini-3.5-flash-lite` -> `gemini-3.8-flash` -> `gemini-4-hydrogen`), and bounded exponential backoff + jitter retries (`MAX_RETRY_PASSES = 3`) on `429`/`503`/`504` spikes.
+- [`verifier.py`](verifier.py): Pure deterministic Python verification (zero AI calls) featuring pre-LLM regex prompt-injection defense (`detect_prompt_injection`), identity checks, line-item and total math checks (`0.01` rounding tolerance), and the `1000.00` human-review threshold.
+- [`db.py`](db.py): SQLite persistent audit log (`audit.db`) storing every processed invoice (`timestamp`, `vendor_name`, `invoice_number`, `total`, `currency`, `extracted_json`, `deterministic_reasons`, `latency_ms`, `status`, `batch_id`, `reviewer_note`, `reviewed_at`) plus deterministic duplicate fraud detection (normalized `vendor_name` + `invoice_number`, or same-batch `vendor_name` + `total`).
+- [`main.py`](main.py): CLI entrypoint connecting `extractor.py` -> `verifier.py` -> `db.py` (with safe failover to `PENDING_HUMAN_REVIEW` if API retries are exhausted) and the `python main.py review` terminal HITL queue.
+- [`eval.py`](eval.py) & [`test_cases.json`](test_cases.json): Sequential 25-case evaluation harness (15 Day 1 cases + 10 torture tests) using an isolated temporary SQLite database and 4-second rate-limit pauses.
+- [`test_verifier.py`](test_verifier.py) & [`test_day2.py`](test_day2.py): Offline unit tests for Day 1 verification and Day 2 SQLite/duplicate/HITL rules.
 
 ---
 
-## Day 1 Evaluation Results
+## Day 2 Evaluation Benchmark (25 Cases)
 
-Evaluated sequentially via `python eval.py` on 15 synthetic test cases (`test_cases.json`):
+Evaluated sequentially via `python eval.py` across 15 original cases and 10 torture tests:
 
-- **Accuracy Score:** `15/15 (100.0%)` across Normal, Messy Edge, and Attack/Injection cases.
-- **Average Speed:** `7.36s` per invoice (excluding rate-limit pauses).
-
----
-
-## Top 2 Remaining Issues
-
-1. **High tail latency** (up to `44.4s` on Case 11) when primary free-tier models return temporary `503`/`504` errors before fallback triggers.
-2. **Text-only input pipeline** (no native PDF/image OCR or multi-currency exchange-rate normalization yet).
+| Run | Pass Rate | Average Latency | Failures / Notes |
+| --- | --- | --- | --- |
+| **Before Fixes (Baseline)** | `21/25 (84.0%)` | `13,947.73 ms` (`13.95s`) | 4 transient `503`/`504` API failures (Cases 2, 17, 23, 24) |
+| **After Fixes** | **`25/25 (100.0%)`** | **`11,530.58 ms` (`11.53s`)** | **0 failures**; plus **13/13** offline unit tests passing |
 
 ---
 
@@ -46,8 +42,9 @@ Evaluated sequentially via `python eval.py` on 15 synthetic test cases (`test_ca
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env   # Add your free GEMINI_API_KEY
-python main.py         # Run built-in synthetic smoke test
-python eval.py         # Run 15-case evaluation suite
-python -m unittest test_verifier.py -v
+cp .env.example .env            # Add your free GEMINI_API_KEY
+python main.py                  # Run built-in synthetic sample invoice
+python main.py review           # Process PENDING_HUMAN_REVIEW queue in audit.db
+python eval.py                  # Run 25-case evaluation suite
+python -m unittest discover -v  # Run all 13 offline unit tests
 ```

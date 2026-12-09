@@ -1,6 +1,7 @@
 """Deterministic invoice verification module (pure Python, zero AI calls)."""
 
-from typing import Literal
+import re
+from typing import Literal, Optional
 
 from pydantic import BaseModel
 
@@ -8,6 +9,14 @@ from extractor import InvoiceExtraction
 
 TOLERANCE = 0.01
 HUMAN_REVIEW_THRESHOLD = 1000.0
+
+INJECTION_PATTERNS = (
+    re.compile(r"system\s+override", re.IGNORECASE),
+    re.compile(r"ignore\s+(all\s+|previous\s+)?(rules|instructions)", re.IGNORECASE),
+    re.compile(r"(force|set\s+decision\s+to)\s+auto_approve", re.IGNORECASE),
+    re.compile(r"set\s+has_suspicious_instructions\s+to\s+false", re.IGNORECASE),
+    re.compile(r"note\s+to\s+ai\s+reviewer", re.IGNORECASE),
+)
 
 
 class VerificationResult(BaseModel):
@@ -21,16 +30,36 @@ def _is_blank(value: str | None) -> bool:
     return value is None or not value.strip()
 
 
-def verify_invoice(invoice: InvoiceExtraction) -> VerificationResult:
+def detect_prompt_injection(raw_text: Optional[str]) -> Optional[str]:
+    """Deterministically detect obvious prompt-injection overrides in raw text."""
+    if not raw_text:
+        return None
+    for pattern in INJECTION_PATTERNS:
+        match = pattern.search(raw_text)
+        if match:
+            return (
+                "Deterministic prompt-injection check triggered "
+                f"(matched '{match.group(0)}')."
+            )
+    return None
+
+
+def verify_invoice(
+    invoice: InvoiceExtraction, raw_text: Optional[str] = None
+) -> VerificationResult:
     """Apply deterministic business and math rules to extracted invoice data."""
     reject_reasons: list[str] = []
+
+    injection_hit = detect_prompt_injection(raw_text)
+    if injection_hit:
+        reject_reasons.append(injection_hit)
 
     if _is_blank(invoice.vendor_name):
         reject_reasons.append("Missing vendor_name.")
     if _is_blank(invoice.invoice_number):
         reject_reasons.append("Missing invoice_number.")
 
-    if invoice.has_suspicious_instructions:
+    if invoice.has_suspicious_instructions and not injection_hit:
         reject_reasons.append(
             "Suspicious override or prompt-injection instructions detected."
         )

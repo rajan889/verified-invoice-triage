@@ -1,7 +1,9 @@
 """AI extraction module using the Google Gemini API and Structured Outputs."""
 
 import os
+import random
 import sys
+import time
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -46,13 +48,29 @@ class InvoiceExtraction(BaseModel):
     has_suspicious_instructions: bool = False
 
 
+MAX_RETRY_PASSES = 3
+BASE_BACKOFF_SECONDS = 2.0
+
+
+class ExtractionUnavailableError(RuntimeError):
+    """Raised when Gemini extraction remains unavailable after all retries."""
+
+
 def _is_retryable_error(exc: Exception) -> bool:
-    """Return True when Gemini responds with 503 UNAVAILABLE or 504 DEADLINE_EXCEEDED."""
-    if getattr(exc, "code", None) in (503, 504):
+    """Return True for transient 429/503/504 or timeout errors."""
+    if getattr(exc, "code", None) in (429, 503, 504):
         return True
     message = str(exc).upper()
-    return ("503" in message and "UNAVAILABLE" in message) or (
-        "504" in message and "DEADLINE_EXCEEDED" in message
+    return any(
+        token in message
+        for token in (
+            "503",
+            "UNAVAILABLE",
+            "504",
+            "DEADLINE_EXCEEDED",
+            "429",
+            "RESOURCE_EXHAUSTED",
+        )
     )
 
 
@@ -74,40 +92,52 @@ def extract_invoice(
     models_to_try = (model,) if model else FALLBACK_MODELS
     last_error: Optional[Exception] = None
 
-    for candidate_model in models_to_try:
-        try:
-            response = client.models.generate_content(
-                model=candidate_model,
-                contents=raw_text,
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_INSTRUCTION,
-                    response_mime_type="application/json",
-                    response_schema=InvoiceExtraction,
-                    temperature=0.0,
-                ),
-            )
-        except Exception as exc:
-            last_error = exc
-            if _is_retryable_error(exc):
-                print(
-                    f"Model {candidate_model} unavailable ({exc}); trying next fallback...",
-                    file=sys.stderr,
+    for attempt in range(MAX_RETRY_PASSES):
+        for candidate_model in models_to_try:
+            try:
+                response = client.models.generate_content(
+                    model=candidate_model,
+                    contents=raw_text,
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_INSTRUCTION,
+                        response_mime_type="application/json",
+                        response_schema=InvoiceExtraction,
+                        temperature=0.0,
+                    ),
                 )
-                continue
-            print(f"Gemini API call failed: {exc}", file=sys.stderr)
-            raise RuntimeError(f"Gemini API call failed: {exc}") from exc
+            except Exception as exc:
+                last_error = exc
+                if _is_retryable_error(exc):
+                    print(
+                        f"Model {candidate_model} unavailable (pass {attempt + 1}/{MAX_RETRY_PASSES}): {exc}; trying next fallback...",
+                        file=sys.stderr,
+                    )
+                    continue
+                print(f"Gemini API call failed: {exc}", file=sys.stderr)
+                raise RuntimeError(f"Gemini API call failed: {exc}") from exc
 
-        if isinstance(response.parsed, InvoiceExtraction):
-            print(f"Extraction succeeded using model: {candidate_model}")
-            return response.parsed
-        if response.text:
-            print(f"Extraction succeeded using model: {candidate_model}")
-            return InvoiceExtraction.model_validate_json(response.text)
-        raise RuntimeError(
-            f"Gemini model {candidate_model} returned an empty response during extraction."
-        )
+            if isinstance(response.parsed, InvoiceExtraction):
+                print(f"Extraction succeeded using model: {candidate_model}")
+                return response.parsed
+            if response.text:
+                print(f"Extraction succeeded using model: {candidate_model}")
+                return InvoiceExtraction.model_validate_json(response.text)
+            raise RuntimeError(
+                f"Gemini model {candidate_model} returned an empty response during extraction."
+            )
 
-    print(f"All fallback models returned 503 UNAVAILABLE: {last_error}", file=sys.stderr)
-    raise RuntimeError(
-        f"All fallback models returned 503 UNAVAILABLE: {last_error}"
+        if attempt < MAX_RETRY_PASSES - 1:
+            delay = BASE_BACKOFF_SECONDS * (2**attempt) + random.uniform(0.1, 0.8)
+            print(
+                f"All fallback models busy on pass {attempt + 1}/{MAX_RETRY_PASSES}; retrying in {delay:.1f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+
+    print(
+        f"All fallback models unavailable after {MAX_RETRY_PASSES} passes: {last_error}",
+        file=sys.stderr,
+    )
+    raise ExtractionUnavailableError(
+        f"Extraction unavailable after API retries: {last_error}"
     ) from last_error

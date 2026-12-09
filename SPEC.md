@@ -57,3 +57,22 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 ## 5. Architecture Rule
 - **Strict Module Separation:** Keep AI extraction (Gemini API call + schema parsing) and deterministic verification (Python business rules + decision logic) in **separate modules**.
 - The extractor module only returns structured data; the verifier module only consumes structured data and outputs the final decision and reasons.
+
+---
+
+## 6. Day 2 Production Upgrades
+
+1. **Persistent Audit Log (SQLite):**
+   - Store every processed invoice in a local SQLite database (`audit.db`).
+   - Required columns/fields: `timestamp`, `vendor_name`, `invoice_number`, `total`, `currency`, `extracted_json`, `deterministic_reasons`, `latency_ms`, and `status` (`AUTO_APPROVE`, `PENDING_HUMAN_REVIEW`, `HUMAN_APPROVED`, `HUMAN_REJECTED`, or `REJECT`).
+
+2. **Duplicate Fraud Detection (Deterministic Code Rule, NOT AI):**
+   - Before approving any invoice, query `audit.db` for an existing record with the same normalized `vendor_name` + `invoice_number`, OR the same normalized `vendor_name` + same `total` within the same invoice batch.
+   - If a match is found, immediately flag it as a duplicate (route to `PENDING_HUMAN_REVIEW` with a clear duplicate reason) without relying on the LLM.
+
+3. **Human-in-the-Loop (HITL) Review Queue:**
+   - Add a terminal review command (e.g., `python main.py review`) that lists all invoices currently in `PENDING_HUMAN_REVIEW` status along with their extracted fields and deterministic flag reasons.
+   - Allow the human reviewer to type `approve` or `reject` plus a short reviewer note, updating the record's status in `audit.db` to `HUMAN_APPROVED` or `HUMAN_REJECTED` with the timestamp and note saved.
+
+4. **Latency Tracking:**
+   - Measure end-to-end processing time in milliseconds (`latency_ms`) for every invoice run, print it in the CLI output, save it to `audit.db`, and compute/print the average latency in milliseconds across all test cases in `eval.py`.
