@@ -6,3 +6,4 @@ venv/
 audit.db
 *.db
 *.sqlite*
+samples/

@@ -74,10 +74,10 @@ def _is_retryable_error(exc: Exception) -> bool:
     )
 
 
-def extract_invoice(
-    raw_text: str, model: Optional[str] = None
+def _generate_extraction(
+    contents: object, model: Optional[str] = None
 ) -> InvoiceExtraction:
-    """Extract structured invoice fields from raw text using Gemini."""
+    """Call Gemini with structured outputs, model fallback, and bounded retries."""
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY")
     if not api_key or api_key == "your_free_gemini_api_key_here":
@@ -97,7 +97,7 @@ def extract_invoice(
             try:
                 response = client.models.generate_content(
                     model=candidate_model,
-                    contents=raw_text,
+                    contents=contents,
                     config=types.GenerateContentConfig(
                         system_instruction=SYSTEM_INSTRUCTION,
                         response_mime_type="application/json",
@@ -141,3 +141,21 @@ def extract_invoice(
     raise ExtractionUnavailableError(
         f"Extraction unavailable after API retries: {last_error}"
     ) from last_error
+
+
+def extract_invoice(
+    raw_text: str, model: Optional[str] = None
+) -> InvoiceExtraction:
+    """Extract structured invoice fields from raw text using Gemini."""
+    return _generate_extraction(raw_text, model=model)
+
+
+def extract_invoice_from_bytes(
+    file_bytes: bytes, mime_type: str, model: Optional[str] = None
+) -> InvoiceExtraction:
+    """Extract structured invoice fields from PDF or image bytes using Gemini."""
+    contents = [
+        types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+        "Extract the structured invoice fields from this document.",
+    ]
+    return _generate_extraction(contents, model=model)

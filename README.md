@@ -69,3 +69,12 @@ Then open **`http://localhost:8501`** in your browser.
 ### Cloud Deployment Notes (Streamlit Community Cloud)
 - **Secrets:** Set `GEMINI_API_KEY` in Streamlit Cloud **App Settings -> Secrets** (`app.py` automatically falls back to `st.secrets["GEMINI_API_KEY"]` when `.env` / `os.environ` is not set).
 - **Ephemeral SQLite Recovery:** Streamlit Community Cloud resets local filesystem storage on app sleep; use the `"Load Demo Records"` button in Tab 3 to repopulate `audit.db` in one click.
+
+---
+
+## Day 4: Multimodal File Upload & CSV Export
+
+- **Tab 1 Native Multimodal File Upload:** Upload PDF (`.pdf`) and image (`.png`, `.jpg`, `.jpeg`) invoices up to `10 MB` directly in Tab 1. `extractor.py` passes file bytes and MIME type to Gemini using `google.genai.types.Part.from_bytes` with the existing `InvoiceExtraction` schema, retry/fallback logic, and latency measurement—with zero external OCR libraries.
+- **Startup Database Safety:** `app.py` automatically initializes the SQLite `audit_log` table on startup/page load so cold cloud container restarts never fail.
+- **Tab 3 Accounting CSV Export:** Click `"Download Approved CSV"` in Tab 3 to export all `AUTO_APPROVE` and `HUMAN_APPROVED` records (`timestamp`, `vendor`, `invoice_number`, `currency`, `total`, `status`, `reviewer_note`).
+- **Offline Tests:** `python -m unittest discover -v` runs **17/17** passing unit tests across Day 1, Day 2, and Day 4 (`test_section8.py`).

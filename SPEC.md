@@ -100,3 +100,21 @@ Every invoice receives **exactly one** final decision along with clear, human-re
    - Top KPI metric cards: Total Invoices, Auto-Approved, Needs Review, Rejected, and Average Latency (ms).
    - Searchable/filterable history table displaying records from `audit_log`.
    - `"Load Demo Records"` button that inserts realistic synthetic audit rows into SQLite so demos work immediately even after Streamlit Community Cloud resets ephemeral storage on sleep.
+
+---
+
+## 8. Multimodal File Upload & CSV Export
+
+1. **File Upload Support (Tab 1):**
+   - Allow users to upload PDF (`.pdf`) and image (`.png`, `.jpg`, `.jpeg`) files up to `10 MB` in Tab 1 alongside the existing raw text paste input.
+   - Reject files larger than `10 MB` with a clear UI warning before calling the API.
+
+2. **Native Multimodal Extraction (`extractor.py`):**
+   - Add a multimodal extraction path that passes uploaded file bytes and MIME type directly to the Gemini API using `google.genai.types.Part.from_bytes(data=file_bytes, mime_type=mime_type)` alongside the extraction prompt.
+   - Reuse the exact same Pydantic schema (`InvoiceExtraction`), model retry/fallback logic, and latency measurement used for raw text—with zero external OCR libraries (no Tesseract, Poppler, or paid OCR services).
+
+3. **Startup Database Safety (`app.py`):**
+   - Ensure `app.py` automatically initializes the SQLite `audit_log` table on startup/page load so cold cloud container restarts never fail before demo records are loaded.
+
+4. **Accounting CSV Export (Tab 3):**
+   - Add a `"Download Approved CSV"` button in Tab 3 (Audit Ledger & Metrics) that exports all records with status `AUTO_APPROVE` or `HUMAN_APPROVED` containing columns: `timestamp`, `vendor`, `invoice_number`, `currency`, `total`, `status`, `reviewer_note`.

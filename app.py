@@ -1,10 +1,13 @@
 """Streamlit Visual Dashboard for the Verified Invoice Triage Agent."""
 
+import csv
+import io
 import json
 import os
 import sqlite3
 import time
 from pathlib import Path
+from typing import Optional
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -17,8 +20,21 @@ from db import (
     log_audit_record,
     record_human_decision,
 )
-from extractor import ExtractionUnavailableError, InvoiceExtraction, extract_invoice
+from extractor import (
+    ExtractionUnavailableError,
+    InvoiceExtraction,
+    extract_invoice,
+    extract_invoice_from_bytes,
+)
 from verifier import VerificationResult, detect_prompt_injection, verify_invoice
+
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MIME_BY_SUFFIX = {
+    ".pdf": "application/pdf",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+}
 
 SAMPLES = {
     "Clean Invoice": (
@@ -70,26 +86,41 @@ def _ensure_api_key() -> None:
 
 
 def _run_triage_pipeline(
-    raw_text: str, db_path: Path = DEFAULT_DB_PATH
+    raw_text: Optional[str] = None,
+    file_bytes: Optional[bytes] = None,
+    mime_type: Optional[str] = None,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> tuple[InvoiceExtraction, VerificationResult, str, float, int]:
     """Execute pre-LLM injection check, extraction, verification, duplicate check, and DB save."""
     _ensure_api_key()
     start = time.perf_counter()
 
-    injection_hit = detect_prompt_injection(raw_text)
-    if injection_hit:
-        extracted = InvoiceExtraction(has_suspicious_instructions=True)
-        result = VerificationResult(decision="REJECT", reasons=[injection_hit])
-    else:
+    if file_bytes is not None and mime_type is not None:
         try:
-            extracted = extract_invoice(raw_text)
-            result = verify_invoice(extracted, raw_text=raw_text)
+            extracted = extract_invoice_from_bytes(file_bytes, mime_type)
+            result = verify_invoice(extracted)
         except ExtractionUnavailableError:
             extracted = InvoiceExtraction()
             result = VerificationResult(
                 decision="NEEDS_HUMAN_REVIEW",
                 reasons=["Extraction unavailable after API retries"],
             )
+    else:
+        text_input = raw_text or ""
+        injection_hit = detect_prompt_injection(text_input)
+        if injection_hit:
+            extracted = InvoiceExtraction(has_suspicious_instructions=True)
+            result = VerificationResult(decision="REJECT", reasons=[injection_hit])
+        else:
+            try:
+                extracted = extract_invoice(text_input)
+                result = verify_invoice(extracted, raw_text=text_input)
+            except ExtractionUnavailableError:
+                extracted = InvoiceExtraction()
+                result = VerificationResult(
+                    decision="NEEDS_HUMAN_REVIEW",
+                    reasons=["Extraction unavailable after API retries"],
+                )
 
     if result.decision != "REJECT":
         dup_reason = find_duplicate(
@@ -217,11 +248,48 @@ def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
     )
 
 
+def build_approved_csv(records: list[dict]) -> bytes:
+    """Build CSV bytes for AUTO_APPROVE and HUMAN_APPROVED audit records."""
+    fieldnames = [
+        "timestamp",
+        "vendor",
+        "invoice_number",
+        "currency",
+        "total",
+        "status",
+        "reviewer_note",
+    ]
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames)
+    writer.writeheader()
+    for row in records:
+        if row.get("status") not in ("AUTO_APPROVE", "HUMAN_APPROVED"):
+            continue
+        writer.writerow(
+            {
+                "timestamp": row.get("timestamp") or "",
+                "vendor": row.get("vendor_name") or "",
+                "invoice_number": row.get("invoice_number") or "",
+                "currency": row.get("currency") or "",
+                "total": row.get("total") if row.get("total") is not None else "",
+                "status": row.get("status") or "",
+                "reviewer_note": row.get("reviewer_note") or "",
+            }
+        )
+    return buffer.getvalue().encode("utf-8")
+
+
 def _render_triage_tab() -> None:
     st.subheader("Triage Raw Vendor Invoice")
 
     if "invoice_input" not in st.session_state:
         st.session_state["invoice_input"] = SAMPLES["Clean Invoice"]
+
+    uploaded_file = st.file_uploader(
+        "Upload Invoice PDF or Image (max 10 MB)",
+        type=["pdf", "png", "jpg", "jpeg"],
+        help="Optional: upload a PDF or image invoice, or paste raw text below.",
+    )
 
     col1, col2, col3 = st.columns(3)
     if col1.button("Clean Invoice", use_container_width=True):
@@ -238,12 +306,47 @@ def _render_triage_tab() -> None:
     )
 
     if st.button("Run Triage", type="primary"):
-        if not raw_text.strip():
-            st.warning("Please enter or select invoice text before running triage.")
+        if uploaded_file is not None:
+            file_bytes = uploaded_file.getvalue()
+            if len(file_bytes) > MAX_UPLOAD_BYTES:
+                st.warning(
+                    "Uploaded file exceeds the 10 MB limit. "
+                    "Please upload a smaller PDF or image."
+                )
+            else:
+                suffix = Path(uploaded_file.name).suffix.lower()
+                mime_type = uploaded_file.type or MIME_BY_SUFFIX.get(
+                    suffix, "application/octet-stream"
+                )
+                with st.spinner(
+                    "Running Gemini multimodal extraction and deterministic rules..."
+                ):
+                    try:
+                        extracted, result, audit_status, latency_ms, record_id = (
+                            _run_triage_pipeline(
+                                file_bytes=file_bytes, mime_type=mime_type
+                            )
+                        )
+                        st.session_state["last_triage"] = {
+                            "extracted": extracted.model_dump(),
+                            "decision": result.decision,
+                            "audit_status": audit_status,
+                            "reasons": result.reasons,
+                            "latency_ms": latency_ms,
+                            "record_id": record_id,
+                        }
+                    except Exception as exc:
+                        st.error(f"Triage failed: {exc}")
+        elif not raw_text.strip():
+            st.warning("Please upload a file or enter invoice text before running triage.")
         else:
-            with st.spinner("Running pre-LLM checks, Gemini extraction, and deterministic rules..."):
+            with st.spinner(
+                "Running pre-LLM checks, Gemini extraction, and deterministic rules..."
+            ):
                 try:
-                    extracted, result, audit_status, latency_ms, record_id = _run_triage_pipeline(raw_text)
+                    extracted, result, audit_status, latency_ms, record_id = (
+                        _run_triage_pipeline(raw_text=raw_text)
+                    )
                     st.session_state["last_triage"] = {
                         "extracted": extracted.model_dump(),
                         "decision": result.decision,
@@ -340,12 +443,24 @@ def _render_review_tab() -> None:
 def _render_ledger_tab() -> None:
     st.subheader("Audit Ledger & Metrics")
 
-    if st.button("Load Demo Records"):
+    records = _fetch_all_audit_records(db_path=DEFAULT_DB_PATH)
+    approved_records = [
+        r for r in records if r["status"] in ("AUTO_APPROVE", "HUMAN_APPROVED")
+    ]
+
+    a1, a2 = st.columns([1, 1])
+    if a1.button("Load Demo Records"):
         _load_demo_records(db_path=DEFAULT_DB_PATH)
         st.success("Inserted 4 synthetic demo records into audit.db.")
         st.rerun()
 
-    records = _fetch_all_audit_records(db_path=DEFAULT_DB_PATH)
+    a2.download_button(
+        "Download Approved CSV",
+        data=build_approved_csv(records),
+        file_name="approved_invoices.csv",
+        mime="text/csv",
+        disabled=not approved_records,
+    )
     total_count = len(records)
     auto_approved = sum(1 for r in records if r["status"] == "AUTO_APPROVE")
     needs_review = sum(1 for r in records if r["status"] == "PENDING_HUMAN_REVIEW")
