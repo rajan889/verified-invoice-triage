@@ -76,3 +76,27 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 
 4. **Latency Tracking:**
    - Measure end-to-end processing time in milliseconds (`latency_ms`) for every invoice run, print it in the CLI output, save it to `audit.db`, and compute/print the average latency in milliseconds across all test cases in `eval.py`.
+
+---
+
+## 7. Visual Dashboard (Streamlit Web App — `app.py`)
+
+1. **Architecture & Reuse Constraint:**
+   - Build a local and cloud-deployable Streamlit web app (`app.py`) that directly imports and reuses existing functions from `extractor.py`, `verifier.py`, and `db.py` without modifying or breaking Day 2 backend logic.
+   - Support reading `GEMINI_API_KEY` from environment variables (`os.environ`) as well as Streamlit Cloud `st.secrets` when deployed.
+
+2. **Tab 1 — Triage Invoice:**
+   - Multi-line text input box to paste raw invoice text.
+   - Three one-click sample buttons (`"Clean Invoice"`, `"Math Fraud Invoice"`, `"Prompt Injection Attack"`) that populate the text box for quick live demos.
+   - `"Run Triage"` button that executes the full triage pipeline (pre-LLM injection check -> LLM extraction -> deterministic math/policy verification -> duplicate check -> SQLite audit log save).
+   - Clear colored status banners: green for `AUTO_APPROVE`, yellow/warning for `PENDING_HUMAN_REVIEW`, and red/error for `REJECT`.
+   - Display extracted line-item table / structured JSON, deterministic rule reasons, and end-to-end processing latency in milliseconds (`latency_ms`).
+
+3. **Tab 2 — HITL Review Queue:**
+   - Query `db.py` for all records currently in `PENDING_HUMAN_REVIEW` status.
+   - Allow selecting a pending invoice, viewing its extracted details and flag reasons, entering a short reviewer note, and clicking `"Approve"` (`HUMAN_APPROVED`) or `"Reject"` (`HUMAN_REJECTED`) to update `audit.db` immediately.
+
+4. **Tab 3 — Audit Ledger & Metrics:**
+   - Top KPI metric cards: Total Invoices, Auto-Approved, Needs Review, Rejected, and Average Latency (ms).
+   - Searchable/filterable history table displaying records from `audit_log`.
+   - `"Load Demo Records"` button that inserts realistic synthetic audit rows into SQLite so demos work immediately even after Streamlit Community Cloud resets ephemeral storage on sleep.

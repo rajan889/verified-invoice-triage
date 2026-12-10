@@ -48,3 +48,24 @@ python main.py review           # Process PENDING_HUMAN_REVIEW queue in audit.db
 python eval.py                  # Run 25-case evaluation suite
 python -m unittest discover -v  # Run all 13 offline unit tests
 ```
+
+---
+
+## Day 3: Visual Streamlit Web Dashboard
+
+Launch the interactive 3-tab dashboard locally from the project root:
+
+```bash
+streamlit run app.py
+```
+
+Then open **`http://localhost:8501`** in your browser.
+
+### Dashboard Tabs
+1. **Tab 1 — Triage Invoice:** Paste raw invoice text or click one of the three sample buttons (`"Clean Invoice"`, `"Math Fraud Invoice"`, `"Prompt Injection Attack"`), then run the full pipeline (`extractor.py` -> `verifier.py` -> `db.py`) with colored status banners (`AUTO_APPROVE`, `PENDING_HUMAN_REVIEW`, `REJECT`), extracted line-item table/JSON, deterministic reasons, and `latency_ms`.
+2. **Tab 2 — HITL Review Queue:** Inspect all records in `PENDING_HUMAN_REVIEW`, enter a reviewer note, and click `"Approve"` (`HUMAN_APPROVED`) or `"Reject"` (`HUMAN_REJECTED`) to update `audit.db` immediately.
+3. **Tab 3 — Audit Ledger & Metrics:** View live KPI cards (`Total Invoices`, `Auto-Approved`, `Needs Review`, `Rejected`, `Avg Latency`), search/filter `audit_log` history, and click `"Load Demo Records"` to seed realistic synthetic rows.
+
+### Cloud Deployment Notes (Streamlit Community Cloud)
+- **Secrets:** Set `GEMINI_API_KEY` in Streamlit Cloud **App Settings -> Secrets** (`app.py` automatically falls back to `st.secrets["GEMINI_API_KEY"]` when `.env` / `os.environ` is not set).
+- **Ephemeral SQLite Recovery:** Streamlit Community Cloud resets local filesystem storage on app sleep; use the `"Load Demo Records"` button in Tab 3 to repopulate `audit.db` in one click.
