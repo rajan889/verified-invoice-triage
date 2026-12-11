@@ -6,8 +6,9 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import MutableMapping
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional
 
 import streamlit as st
 from dotenv import load_dotenv
@@ -29,12 +30,32 @@ from extractor import (
 from verifier import VerificationResult, detect_prompt_injection, verify_invoice
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_SESSION_RUNS = 10
 MIME_BY_SUFFIX = {
     ".pdf": "application/pdf",
     ".png": "image/png",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
 }
+
+
+def has_session_quota(session_state: MutableMapping[str, Any]) -> bool:
+    """Return True if the current session has remaining triage runs."""
+    return int(session_state.get("session_runs", 0)) < MAX_SESSION_RUNS
+
+
+def increment_session_runs(session_state: MutableMapping[str, Any]) -> int:
+    """Increment and return the session triage run counter."""
+    updated = int(session_state.get("session_runs", 0)) + 1
+    session_state["session_runs"] = updated
+    return updated
+
+
+def count_verified_units(records: list[dict]) -> int:
+    """Count total approved invoices (AUTO_APPROVE + HUMAN_APPROVED)."""
+    return sum(
+        1 for row in records if row.get("status") in ("AUTO_APPROVE", "HUMAN_APPROVED")
+    )
 
 SAMPLES = {
     "Clean Invoice": (
@@ -284,6 +305,7 @@ def _render_triage_tab() -> None:
 
     if "invoice_input" not in st.session_state:
         st.session_state["invoice_input"] = SAMPLES["Clean Invoice"]
+    st.session_state.setdefault("session_runs", 0)
 
     uploaded_file = st.file_uploader(
         "Upload Invoice PDF or Image (max 10 MB)",
@@ -313,7 +335,13 @@ def _render_triage_tab() -> None:
                     "Uploaded file exceeds the 10 MB limit. "
                     "Please upload a smaller PDF or image."
                 )
+            elif not has_session_quota(st.session_state):
+                st.info(
+                    "You have reached the 10-run session demo limit. "
+                    "Please reach out for a custom pilot test."
+                )
             else:
+                increment_session_runs(st.session_state)
                 suffix = Path(uploaded_file.name).suffix.lower()
                 mime_type = uploaded_file.type or MIME_BY_SUFFIX.get(
                     suffix, "application/octet-stream"
@@ -339,7 +367,13 @@ def _render_triage_tab() -> None:
                         st.error(f"Triage failed: {exc}")
         elif not raw_text.strip():
             st.warning("Please upload a file or enter invoice text before running triage.")
+        elif not has_session_quota(st.session_state):
+            st.info(
+                "You have reached the 10-run session demo limit. "
+                "Please reach out for a custom pilot test."
+            )
         else:
+            increment_session_runs(st.session_state)
             with st.spinner(
                 "Running pre-LLM checks, Gemini extraction, and deterministic rules..."
             ):
@@ -465,16 +499,22 @@ def _render_ledger_tab() -> None:
     auto_approved = sum(1 for r in records if r["status"] == "AUTO_APPROVE")
     needs_review = sum(1 for r in records if r["status"] == "PENDING_HUMAN_REVIEW")
     rejected = sum(1 for r in records if r["status"] in ("REJECT", "HUMAN_REJECTED"))
+    verified_units = count_verified_units(records)
     avg_latency = (
         sum(float(r["latency_ms"]) for r in records) / total_count if total_count else 0.0
     )
 
-    k1, k2, k3, k4, k5 = st.columns(5)
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
     k1.metric("Total Invoices", total_count)
     k2.metric("Auto-Approved", auto_approved)
     k3.metric("Needs Review", needs_review)
     k4.metric("Rejected", rejected)
-    k5.metric("Avg Latency", f"{avg_latency:.2f} ms")
+    k5.metric("Verified Units Processed", verified_units)
+    k6.metric("Avg Latency", f"{avg_latency:.2f} ms")
+    st.caption(
+        f"Pay-per-verified-invoice metering: {verified_units} verified unit(s) "
+        "(AUTO_APPROVE + HUMAN_APPROVED) recorded in audit.db."
+    )
 
     if not records:
         st.info("No audit records yet. Run a triage in Tab 1 or click 'Load Demo Records'.")

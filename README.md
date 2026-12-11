@@ -78,3 +78,11 @@ Then open **`http://localhost:8501`** in your browser.
 - **Startup Database Safety:** `app.py` automatically initializes the SQLite `audit_log` table on startup/page load so cold cloud container restarts never fail.
 - **Tab 3 Accounting CSV Export:** Click `"Download Approved CSV"` in Tab 3 to export all `AUTO_APPROVE` and `HUMAN_APPROVED` records (`timestamp`, `vendor`, `invoice_number`, `currency`, `total`, `status`, `reviewer_note`).
 - **Offline Tests:** `python -m unittest discover -v` runs **17/17** passing unit tests across Day 1, Day 2, and Day 4 (`test_section8.py`).
+
+---
+
+## Day 5: Silent Session Quota Guard & Usage Metering
+
+- **Silent Session Quota Guard:** `app.py` keeps the UI clean with no sidebar and no visitor API key input box (using `st.secrets` / environment key only). Each browser session allows up to **10** invoice triage runs via `st.session_state`; attempting an 11th run blocks the Gemini API call and invites visitors to reach out for a custom pilot test.
+- **Verified Units Usage Metering:** Tab 3 displays a `"Verified Units Processed"` metric card counting total approved invoices (`AUTO_APPROVE + HUMAN_APPROVED`) alongside a pay-per-verified-invoice usage summary note.
+- **Offline Tests:** `python -m unittest discover -v` runs **19/19** passing unit tests (including `test_section9.py`).

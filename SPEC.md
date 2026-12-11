@@ -118,3 +118,15 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 
 4. **Accounting CSV Export (Tab 3):**
    - Add a `"Download Approved CSV"` button in Tab 3 (Audit Ledger & Metrics) that exports all records with status `AUTO_APPROVE` or `HUMAN_APPROVED` containing columns: `timestamp`, `vendor`, `invoice_number`, `currency`, `total`, `status`, `reviewer_note`.
+
+---
+
+## 9. Silent Session Quota Guard & Usage Metering
+
+1. **Silent Session Quota Guard (`app.py`):**
+   - Keep the UI clean with **no sidebar** and **no visitor API key input box** (continue using `st.secrets` / environment key only).
+   - Track triage runs per browser session via `st.session_state` and allow up to **10** invoice triage runs per session.
+   - If a visitor attempts an 11th run in the same session, block the Gemini API call and display a polite message inviting them to reach out for a custom pilot test.
+
+2. **Verified Units Usage Metering (Tab 3):**
+   - In Tab 3 (Audit Ledger & Metrics), display a `"Verified Units Processed"` metric card counting total approved invoices (`AUTO_APPROVE` + `HUMAN_APPROVED`) alongside a concise pay-per-verified-invoice usage summary note.
