@@ -27,7 +27,20 @@ from extractor import (
     extract_invoice,
     extract_invoice_from_bytes,
 )
-from verifier import VerificationResult, detect_prompt_injection, verify_invoice
+from rag_store import (
+    has_vendor_contract,
+    ingest_contract,
+    init_contract_store,
+    list_contract_chunks,
+    retrieve_contract_clauses,
+    seed_sample_contracts,
+)
+from verifier import (
+    VerificationResult,
+    detect_prompt_injection,
+    verify_contract_clauses,
+    verify_invoice,
+)
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_SESSION_RUNS = 10
@@ -157,6 +170,39 @@ def _run_triage_pipeline(
                 reasons=[dup_reason, *extra],
             )
 
+    if (
+        result.decision != "REJECT"
+        and extracted.vendor_name
+        and has_vendor_contract(extracted.vendor_name, db_path=db_path)
+    ):
+        clauses_by_item = [
+            retrieve_contract_clauses(
+                extracted.vendor_name,
+                item.description or "",
+                top_k=3,
+                db_path=db_path,
+            )
+            for item in extracted.line_items
+        ]
+        contract_flags, cited_clauses = verify_contract_clauses(
+            extracted, clauses_by_item
+        )
+        if contract_flags:
+            base_reasons = (
+                result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
+            )
+            result = VerificationResult(
+                decision="NEEDS_HUMAN_REVIEW",
+                reasons=[*base_reasons, *contract_flags],
+                cited_clauses=cited_clauses,
+            )
+        else:
+            result = VerificationResult(
+                decision=result.decision,
+                reasons=result.reasons,
+                cited_clauses=cited_clauses,
+            )
+
     audit_status = (
         "PENDING_HUMAN_REVIEW"
         if result.decision == "NEEDS_HUMAN_REVIEW"
@@ -172,6 +218,7 @@ def _run_triage_pipeline(
         deterministic_reasons=result.reasons,
         latency_ms=latency_ms,
         status=audit_status,  # type: ignore[arg-type]
+        cited_clauses=result.cited_clauses,
         db_path=db_path,
     )
     return extracted, result, audit_status, latency_ms, record_id
@@ -360,6 +407,7 @@ def _render_triage_tab() -> None:
                             "decision": result.decision,
                             "audit_status": audit_status,
                             "reasons": result.reasons,
+                            "cited_clauses": result.cited_clauses,
                             "latency_ms": latency_ms,
                             "record_id": record_id,
                         }
@@ -386,6 +434,7 @@ def _render_triage_tab() -> None:
                         "decision": result.decision,
                         "audit_status": audit_status,
                         "reasons": result.reasons,
+                        "cited_clauses": result.cited_clauses,
                         "latency_ms": latency_ms,
                         "record_id": record_id,
                     }
@@ -412,6 +461,15 @@ def _render_triage_tab() -> None:
     st.markdown("**Deterministic Rule Reasons**")
     for reason in last["reasons"]:
         st.write(f"- {reason}")
+
+    cited = last.get("cited_clauses") or []
+    if cited:
+        st.markdown("**Cited Contract Clauses**")
+        for clause in cited:
+            st.write(
+                f"- `[{clause['contract_id']} / {clause['clause_id']}]` "
+                f"{clause['chunk_text']}"
+            )
 
     line_items = last["extracted"].get("line_items") or []
     if line_items:
@@ -452,6 +510,16 @@ def _render_review_tab() -> None:
     st.markdown("**Deterministic Flag Reasons**")
     for reason in json.loads(selected["deterministic_reasons"]):
         st.write(f"- {reason}")
+
+    cited_raw = selected.get("cited_clauses")
+    cited_list = json.loads(cited_raw) if cited_raw else []
+    if cited_list:
+        st.markdown("**Cited Contract Clauses**")
+        for clause in cited_list:
+            st.write(
+                f"- `[{clause['contract_id']} / {clause['clause_id']}]` "
+                f"{clause['chunk_text']}"
+            )
 
     with st.expander("View Extracted JSON", expanded=True):
         st.json(json.loads(selected["extracted_json"]))
@@ -549,6 +617,56 @@ def _render_ledger_tab() -> None:
     st.dataframe(filtered, use_container_width=True, hide_index=True)
 
 
+def _render_contracts_tab() -> None:
+    st.subheader("Vendor Contracts (RAG Knowledge Store)")
+
+    if st.button("Load Sample Contracts"):
+        inserted = seed_sample_contracts(db_path=DEFAULT_DB_PATH)
+        if inserted > 0:
+            st.success(f"Seeded {inserted} synthetic contract clause(s).")
+        else:
+            st.info("Sample vendor contracts are already loaded.")
+        st.rerun()
+
+    with st.form("add_contract_form", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        vendor_name = c1.text_input(
+            "Vendor Name", placeholder="e.g., SUMMIT OFFICE SUPPLIES LTD"
+        )
+        contract_id = c2.text_input(
+            "Contract ID", placeholder="e.g., MSA-2026-SUMMIT"
+        )
+        contract_text = st.text_area(
+            "Contract Clauses (one clause per line)",
+            placeholder=(
+                "CL-01: Ergonomic Desk Lamp — approved unit rate $45.00 per unit.\n"
+                "CL-02: Wireless Keyboard — approved unit rate $50.00 per unit."
+            ),
+            height=130,
+        )
+        submitted = st.form_submit_button("Save Contract", type="primary")
+        if submitted:
+            if not vendor_name.strip() or not contract_id.strip() or not contract_text.strip():
+                st.warning("Please enter Vendor Name, Contract ID, and at least one clause.")
+            else:
+                count = ingest_contract(
+                    vendor_name=vendor_name,
+                    contract_id=contract_id,
+                    contract_text=contract_text,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                st.success(f"Saved {count} clause(s) for {vendor_name.strip().upper()}.")
+                st.rerun()
+
+    chunks = list_contract_chunks(db_path=DEFAULT_DB_PATH)
+    if not chunks:
+        st.info("No vendor contracts stored yet. Click 'Load Sample Contracts' or add one above.")
+        return
+
+    st.markdown("**Stored Contract Clauses**")
+    st.dataframe(chunks, use_container_width=True, hide_index=True)
+
+
 def main() -> None:
     st.set_page_config(
         page_title="Verified Invoice Triage Agent",
@@ -559,8 +677,14 @@ def main() -> None:
     st.caption("Gemini Structured Extraction + Deterministic Python Verification + SQLite Audit Log")
 
     init_db(DEFAULT_DB_PATH)
-    tab1, tab2, tab3 = st.tabs(
-        ["Triage Invoice", "HITL Review Queue", "Audit Ledger & Metrics"]
+    init_contract_store(DEFAULT_DB_PATH)
+    tab1, tab2, tab3, tab4 = st.tabs(
+        [
+            "Triage Invoice",
+            "HITL Review Queue",
+            "Audit Ledger & Metrics",
+            "Vendor Contracts",
+        ]
     )
     with tab1:
         _render_triage_tab()
@@ -568,6 +692,8 @@ def main() -> None:
         _render_review_tab()
     with tab3:
         _render_ledger_tab()
+    with tab4:
+        _render_contracts_tab()
 
 
 if __name__ == "__main__":

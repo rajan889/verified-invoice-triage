@@ -15,7 +15,13 @@ from db import (
     record_human_decision,
 )
 from extractor import ExtractionUnavailableError, InvoiceExtraction, extract_invoice
-from verifier import VerificationResult, detect_prompt_injection, verify_invoice
+from rag_store import has_vendor_contract, retrieve_contract_clauses
+from verifier import (
+    VerificationResult,
+    detect_prompt_injection,
+    verify_contract_clauses,
+    verify_invoice,
+)
 
 SAMPLE_INVOICE = """
 SYNTHETIC VENDOR CO.
@@ -80,6 +86,39 @@ def triage_invoice(
                 reasons=[dup_reason, *extra_reasons],
             )
 
+    if (
+        result.decision != "REJECT"
+        and extracted.vendor_name
+        and has_vendor_contract(extracted.vendor_name, db_path=db_path)
+    ):
+        clauses_by_item = [
+            retrieve_contract_clauses(
+                extracted.vendor_name,
+                item.description or "",
+                top_k=3,
+                db_path=db_path,
+            )
+            for item in extracted.line_items
+        ]
+        contract_flags, cited_clauses = verify_contract_clauses(
+            extracted, clauses_by_item
+        )
+        if contract_flags:
+            base_reasons = (
+                result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
+            )
+            result = VerificationResult(
+                decision="NEEDS_HUMAN_REVIEW",
+                reasons=[*base_reasons, *contract_flags],
+                cited_clauses=cited_clauses,
+            )
+        else:
+            result = VerificationResult(
+                decision=result.decision,
+                reasons=result.reasons,
+                cited_clauses=cited_clauses,
+            )
+
     latency_ms = round((time.perf_counter() - start) * 1000, 2)
     audit_status = _to_audit_status(result.decision)
     record_id = log_audit_record(
@@ -92,6 +131,7 @@ def triage_invoice(
         latency_ms=latency_ms,
         status=audit_status,
         batch_id=batch_id,
+        cited_clauses=result.cited_clauses,
         db_path=db_path,
     )
     return extracted, result, latency_ms, record_id

@@ -86,3 +86,13 @@ Then open **`http://localhost:8501`** in your browser.
 - **Silent Session Quota Guard:** `app.py` keeps the UI clean with no sidebar and no visitor API key input box (using `st.secrets` / environment key only). Each browser session allows up to **10** invoice triage runs via `st.session_state`; attempting an 11th run blocks the Gemini API call and invites visitors to reach out for a custom pilot test.
 - **Verified Units Usage Metering:** Tab 3 displays a `"Verified Units Processed"` metric card counting total approved invoices (`AUTO_APPROVE + HUMAN_APPROVED`) alongside a pay-per-verified-invoice usage summary note.
 - **Offline Tests:** `python -m unittest discover -v` runs **19/19** passing unit tests (including `test_section9.py`).
+
+---
+
+## Day 6: Contract-Aware RAG & Grounded Rate Verification
+
+- **Lightweight SQLite Contract Knowledge Store (`rag_store.py`):** Stores vendor contract clauses in `contract_chunks` inside `audit.db` using SQLite + standard Python math + `google-genai` embeddings (`gemini-embedding-001` with retry and local fallback)—with zero heavy ML dependencies added to `requirements.txt`.
+- **Vendor-Isolated Hybrid Retrieval:** Filters `contract_chunks` strictly by normalized `vendor_name` first so clauses never leak across vendors, then ranks matching clauses via hybrid scoring (cosine similarity + keyword overlap) to return the top 3 clauses.
+- **Grounded Rate & Scope Verification (`verifier.py`):** Deterministically checks line items against contracted unit rates and approved service scope, flagging overcharges or uncovered services as `PENDING_HUMAN_REVIEW` with exact `[contract_id / clause_id]` citations in `deterministic_reasons` and `cited_clauses` while preserving Day 1–5 behavior for uncontracted vendors.
+- **Vendor Contracts UI (`app.py`):** Added a **Vendor Contracts** tab with paste/save and one-click `"Load Sample Contracts"` seeding, plus cited contract clauses displayed in Tab 1 triage results and Tab 2 HITL review.
+- **Test & Eval Coverage:** **27/27** offline unit tests (`python -m unittest discover -v`), **25/25** baseline evals (`python eval.py`), and **8/8** Contract RAG evals (`python eval.py --rag`) passing.

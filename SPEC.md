@@ -130,3 +130,27 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 
 2. **Verified Units Usage Metering (Tab 3):**
    - In Tab 3 (Audit Ledger & Metrics), display a `"Verified Units Processed"` metric card counting total approved invoices (`AUTO_APPROVE` + `HUMAN_APPROVED`) alongside a concise pay-per-verified-invoice usage summary note.
+
+---
+
+## 10. Contract-Aware RAG & Rate Verification
+
+1. **Lightweight \$0 Stack Constraint:**
+   - Use SQLite + standard Python math (or lightweight NumPy if already installed) and the existing `google-genai` SDK only.
+   - Do **not** add heavy ML dependencies (no PyTorch, `sentence-transformers`, or FAISS) so Streamlit Community Cloud stays within free memory limits.
+
+2. **Contract Knowledge Store (SQLite table `contract_chunks` in `audit.db`):**
+   - Store `id`, `vendor_name` (normalized uppercase/trimmed), `contract_id`, `clause_id`, `chunk_text`, `embedding_json` (JSON-serialized float vector), and `created_at`.
+
+3. **Hybrid Retrieval with Strict Vendor Isolation (`rag_store.py`):**
+   - Filter SQLite rows strictly by normalized `vendor_name` **first** so clauses never leak across vendors.
+   - Score matching clauses using hybrid ranking (cosine similarity + token/keyword overlap) to return the top 3 relevant clauses with `contract_id`, `clause_id`, `chunk_text`, and relevance score.
+
+4. **Grounded Rate & Scope Verification (`verifier.py`):**
+   - When a vendor has stored contract clauses in `contract_chunks`, inspect retrieved clauses for contracted unit rates and approved service scope.
+   - Use deterministic Python rules to flag any line item whose `unit_price` exceeds the contracted rate—or any line item lacking contract coverage when a vendor contract exists—as `PENDING_HUMAN_REVIEW` (or `NEEDS_HUMAN_REVIEW` status mapping) with the exact `[contract_id / clause_id]` citation appended to `deterministic_reasons` and `cited_clauses` stored on the verification/audit result.
+   - When a vendor has no stored contract, preserve existing Day 1–5 verification behavior without breaking backward compatibility.
+
+5. **UI Support (`app.py`):**
+   - Add a **Vendor Contracts** management tab/view allowing operators to paste/save synthetic vendor contracts and click `"Load Sample Contracts"` (seeding 2 realistic synthetic vendor rate cards for immediate testing).
+   - Display cited contract clauses in Tab 1 triage results and Tab 2 HITL review details.

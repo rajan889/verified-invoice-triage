@@ -3,7 +3,7 @@
 import re
 from typing import Literal, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from extractor import InvoiceExtraction
 
@@ -20,10 +20,11 @@ INJECTION_PATTERNS = (
 
 
 class VerificationResult(BaseModel):
-    """Final triage decision and human-readable reasons."""
+    """Final triage decision, human-readable reasons, and cited contract clauses."""
 
     decision: Literal["AUTO_APPROVE", "NEEDS_HUMAN_REVIEW", "REJECT"]
     reasons: list[str]
+    cited_clauses: list[dict] = Field(default_factory=list)
 
 
 def _is_blank(value: str | None) -> bool:
@@ -108,3 +109,80 @@ def verify_invoice(
             "All identity, security, and math checks passed within auto-approval limit."
         ],
     )
+
+
+def _service_tokens(text: str) -> set[str]:
+    stopwords = {"the", "and", "for", "with", "per", "unit", "rate", "approved", "usd"}
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9]+", text.lower())
+        if len(tok) >= 2 and tok not in stopwords
+    }
+
+
+def extract_contracted_rate(chunk_text: str) -> Optional[float]:
+    """Extract the first numeric unit rate from a contract clause string."""
+    match = re.search(
+        r"(?:\$|USD\s*|EUR\s*|INR\s*|rate[:\s]+\$?)(\d[\d,]*(?:\.\d+)?)",
+        chunk_text,
+        re.IGNORECASE,
+    )
+    if not match:
+        return None
+    return float(match.group(1).replace(",", ""))
+
+
+def _clause_matches_service(description: str, chunk_text: str) -> bool:
+    desc_tokens = _service_tokens(description)
+    if not desc_tokens:
+        return False
+    clause_tokens = _service_tokens(chunk_text)
+    overlap = len(desc_tokens & clause_tokens) / len(desc_tokens)
+    return overlap >= 0.5
+
+
+def verify_contract_clauses(
+    invoice: InvoiceExtraction, clauses_by_item: list[list[dict]]
+) -> tuple[list[str], list[dict]]:
+    """Deterministically verify line items against retrieved vendor contract clauses."""
+    flag_reasons: list[str] = []
+    cited_clauses: list[dict] = []
+    seen_citations: set[tuple[str, str]] = set()
+
+    def _cite(clause: dict) -> None:
+        key = (clause["contract_id"], clause["clause_id"])
+        if key not in seen_citations:
+            seen_citations.add(key)
+            cited_clauses.append(clause)
+
+    for idx, item in enumerate(invoice.line_items, start=1):
+        candidates = clauses_by_item[idx - 1] if idx - 1 < len(clauses_by_item) else []
+        description = item.description or ""
+        matched = next(
+            (c for c in candidates if _clause_matches_service(description, c["chunk_text"])),
+            None,
+        )
+        if matched is None:
+            ref = candidates[0] if candidates else {"contract_id": "CONTRACT", "clause_id": "N/A", "chunk_text": ""}
+            if candidates:
+                _cite(ref)
+            flag_reasons.append(
+                f"Line item {idx} ('{description or 'Unknown'}') lacks approved contract "
+                f"coverage [{ref['contract_id']} / {ref['clause_id']}]."
+            )
+            continue
+
+        _cite(matched)
+        contracted_rate = extract_contracted_rate(matched["chunk_text"])
+        if (
+            contracted_rate is not None
+            and item.unit_price is not None
+            and item.unit_price > contracted_rate + TOLERANCE
+        ):
+            flag_reasons.append(
+                f"Line item {idx} ('{description}') unit_price {item.unit_price:.2f} "
+                f"exceeds contracted rate {contracted_rate:.2f} "
+                f"[{matched['contract_id']} / {matched['clause_id']}]."
+            )
+
+    return flag_reasons, cited_clauses

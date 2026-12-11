@@ -57,10 +57,17 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 status TEXT NOT NULL,
                 batch_id TEXT,
                 reviewer_note TEXT,
-                reviewed_at TEXT
+                reviewed_at TEXT,
+                cited_clauses TEXT
             )
             """
         )
+        existing_cols = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
+        }
+        if "cited_clauses" not in existing_cols:
+            conn.execute("ALTER TABLE audit_log ADD COLUMN cited_clauses TEXT")
 
 
 def find_duplicate(
@@ -118,21 +125,24 @@ def log_audit_record(
     latency_ms: float,
     status: AuditStatus,
     batch_id: Optional[str] = None,
+    cited_clauses: Optional[list[dict]] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Insert a processed invoice record into audit_log and return its row ID."""
     init_db(db_path)
     timestamp = datetime.now(timezone.utc).isoformat()
     reasons_json = json.dumps(deterministic_reasons)
+    cited_json = json.dumps(cited_clauses or [])
 
     with _connect(db_path) as conn:
         cursor = conn.execute(
             """
             INSERT INTO audit_log (
                 timestamp, vendor_name, invoice_number, total, currency,
-                extracted_json, deterministic_reasons, latency_ms, status, batch_id
+                extracted_json, deterministic_reasons, latency_ms, status, batch_id,
+                cited_clauses
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 timestamp,
@@ -145,6 +155,7 @@ def log_audit_record(
                 latency_ms,
                 status,
                 batch_id,
+                cited_json,
             ),
         )
         return int(cursor.lastrowid)
