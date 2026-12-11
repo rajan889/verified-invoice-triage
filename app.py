@@ -221,7 +221,35 @@ def _run_triage_pipeline(
         cited_clauses=result.cited_clauses,
         db_path=db_path,
     )
+    persisted = _fetch_audit_record_by_id(record_id, db_path=db_path)
+    if persisted is not None:
+        audit_status = persisted["status"]
+        persisted_reasons = json.loads(persisted["deterministic_reasons"])
+        if persisted_reasons != result.reasons or (
+            audit_status == "REJECT" and result.decision != "REJECT"
+        ):
+            result = VerificationResult(
+                decision="REJECT" if audit_status == "REJECT" else result.decision,
+                reasons=persisted_reasons,
+                cited_clauses=result.cited_clauses,
+            )
     return extracted, result, audit_status, latency_ms, record_id
+
+
+def _fetch_audit_record_by_id(
+    record_id: int, db_path: Path = DEFAULT_DB_PATH
+) -> Optional[dict]:
+    """Read a single audit_log row by ID so UI state matches persisted DB status."""
+    init_db(db_path)
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute(
+            "SELECT * FROM audit_log WHERE id = ?", (record_id,)
+        ).fetchone()
+        return dict(row) if row is not None else None
+    finally:
+        conn.close()
 
 
 def _fetch_all_audit_records(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
