@@ -5,18 +5,16 @@ import json
 import math
 import os
 import re
-import sqlite3
 import time
-from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Iterator, Optional
+from typing import Optional
 
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-DEFAULT_DB_PATH = Path(__file__).with_name("audit.db")
+from db import DEFAULT_DB_PATH, is_postgres_mode, open_connection, sql_placeholder
 EMBEDDING_MODEL = "gemini-embedding-001"
 STOPWORDS = frozenset({"the", "and", "for", "with", "per", "unit", "rate", "max", "usd"})
 
@@ -53,27 +51,18 @@ def normalize_vendor_name(vendor_name: Optional[str]) -> str:
     return " ".join(vendor_name.strip().upper().split())
 
 
-@contextmanager
-def _connect(db_path: Path | str) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
-
-
 def init_contract_store(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     """Create the contract_chunks table if it does not already exist."""
-    with _connect(db_path) as conn:
+    id_col = (
+        "SERIAL PRIMARY KEY"
+        if is_postgres_mode(db_path)
+        else "INTEGER PRIMARY KEY AUTOINCREMENT"
+    )
+    with open_connection(db_path) as conn:
         conn.execute(
-            """
+            f"""
             CREATE TABLE IF NOT EXISTS contract_chunks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                id {id_col},
                 vendor_name TEXT NOT NULL,
                 contract_id TEXT NOT NULL,
                 clause_id TEXT NOT NULL,
@@ -168,8 +157,9 @@ def ingest_contract(
         return 0
 
     created_at = datetime.now(timezone.utc).isoformat()
+    ph = sql_placeholder(db_path)
     inserted = 0
-    with _connect(db_path) as conn:
+    with open_connection(db_path) as conn:
         for idx, line in enumerate(lines, start=1):
             match = re.match(r"^(CL-\d+)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
             if match:
@@ -181,11 +171,11 @@ def ingest_contract(
 
             embedding = generate_embedding(chunk_text)
             conn.execute(
-                """
+                f"""
                 INSERT INTO contract_chunks (
                     vendor_name, contract_id, clause_id, chunk_text, embedding_json, created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
                 """,
                 (
                     norm_vendor,
@@ -208,9 +198,10 @@ def has_vendor_contract(
     if not norm_vendor:
         return False
     init_contract_store(db_path)
-    with _connect(db_path) as conn:
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
         row = conn.execute(
-            "SELECT 1 FROM contract_chunks WHERE vendor_name = ? LIMIT 1",
+            f"SELECT 1 FROM contract_chunks WHERE vendor_name = {ph} LIMIT 1",
             (norm_vendor,),
         ).fetchone()
     return row is not None
@@ -228,12 +219,13 @@ def retrieve_contract_clauses(
     if not norm_vendor:
         return []
 
-    with _connect(db_path) as conn:
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT contract_id, clause_id, chunk_text, embedding_json
             FROM contract_chunks
-            WHERE vendor_name = ?
+            WHERE vendor_name = {ph}
             """,
             (norm_vendor,),
         ).fetchall()
@@ -265,7 +257,7 @@ def retrieve_contract_clauses(
 def list_contract_chunks(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
     """Return all stored contract clauses without raw embedding vectors."""
     init_contract_store(db_path)
-    with _connect(db_path) as conn:
+    with open_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT id, vendor_name, contract_id, clause_id, chunk_text, created_at

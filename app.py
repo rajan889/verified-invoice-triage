@@ -4,7 +4,6 @@ import csv
 import io
 import json
 import os
-import sqlite3
 import time
 from collections.abc import MutableMapping
 from pathlib import Path
@@ -16,7 +15,10 @@ from dotenv import load_dotenv
 from db import (
     DEFAULT_DB_PATH,
     find_duplicate,
+    get_all_audit_records,
+    get_audit_record_by_id,
     get_pending_reviews,
+    get_storage_backend,
     init_db,
     log_audit_record,
     record_human_decision,
@@ -106,17 +108,18 @@ SAMPLES = {
 }
 
 
-def _ensure_api_key() -> None:
-    """Load GEMINI_API_KEY from .env/os.environ or Streamlit Cloud st.secrets."""
-    load_dotenv()
-    if os.getenv("GEMINI_API_KEY"):
-        return
-    try:
-        secret_key = st.secrets.get("GEMINI_API_KEY")
-        if secret_key:
-            os.environ["GEMINI_API_KEY"] = str(secret_key)
-    except Exception:
-        pass
+def _ensure_runtime_config() -> None:
+    """Load GEMINI_API_KEY and DATABASE_URL from .env/os.environ or Streamlit st.secrets."""
+    load_dotenv(override=False)
+    for key in ("GEMINI_API_KEY", "DATABASE_URL"):
+        if os.getenv(key):
+            continue
+        try:
+            secret_val = st.secrets.get(key)
+            if secret_val:
+                os.environ[key] = str(secret_val)
+        except Exception:
+            pass
 
 
 def _run_triage_pipeline(
@@ -126,7 +129,7 @@ def _run_triage_pipeline(
     db_path: Path = DEFAULT_DB_PATH,
 ) -> tuple[InvoiceExtraction, VerificationResult, str, float, int]:
     """Execute pre-LLM injection check, extraction, verification, duplicate check, and DB save."""
-    _ensure_api_key()
+    _ensure_runtime_config()
     start = time.perf_counter()
 
     if file_bytes is not None and mime_type is not None:
@@ -240,28 +243,12 @@ def _fetch_audit_record_by_id(
     record_id: int, db_path: Path = DEFAULT_DB_PATH
 ) -> Optional[dict]:
     """Read a single audit_log row by ID so UI state matches persisted DB status."""
-    init_db(db_path)
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT * FROM audit_log WHERE id = ?", (record_id,)
-        ).fetchone()
-        return dict(row) if row is not None else None
-    finally:
-        conn.close()
+    return get_audit_record_by_id(record_id, db_path=db_path)
 
 
 def _fetch_all_audit_records(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
     """Read all rows from audit_log ordered newest-first."""
-    init_db(db_path)
-    conn = sqlite3.connect(str(db_path))
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchall()
-        return [dict(row) for row in rows]
-    finally:
-        conn.close()
+    return get_all_audit_records(db_path=db_path)
 
 
 def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
@@ -696,13 +683,17 @@ def _render_contracts_tab() -> None:
 
 
 def main() -> None:
+    _ensure_runtime_config()
     st.set_page_config(
         page_title="Verified Invoice Triage Agent",
         page_icon="🧾",
         layout="wide",
     )
     st.title("Verified Invoice Triage Agent")
-    st.caption("Gemini Structured Extraction + Deterministic Python Verification + SQLite Audit Log")
+    st.caption(
+        "Gemini Structured Extraction + Deterministic Python Verification + "
+        f"Contract RAG | Storage: {get_storage_backend(DEFAULT_DB_PATH)}"
+    )
 
     init_db(DEFAULT_DB_PATH)
     init_contract_store(DEFAULT_DB_PATH)

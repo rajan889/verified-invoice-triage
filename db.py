@@ -1,11 +1,14 @@
-"""SQLite audit log and deterministic duplicate fraud detection module."""
+"""Dual-mode SQLite / PostgreSQL audit log and deterministic duplicate detection."""
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator, Literal, Optional
+
+from dotenv import load_dotenv
 
 DEFAULT_DB_PATH = Path(__file__).with_name("audit.db")
 
@@ -18,6 +21,30 @@ AuditStatus = Literal[
 ]
 
 
+def _get_database_url() -> str:
+    """Return normalized DATABASE_URL when set, without overriding explicit env changes."""
+    load_dotenv(override=False)
+    url = (os.getenv("DATABASE_URL") or "").strip()
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://") :]
+    return url
+
+
+def is_postgres_mode(db_path: Path | str = DEFAULT_DB_PATH) -> bool:
+    """Use PostgreSQL when DATABASE_URL is set and no custom local db_path overrides it."""
+    return Path(db_path) == DEFAULT_DB_PATH and bool(_get_database_url())
+
+
+def get_storage_backend(db_path: Path | str = DEFAULT_DB_PATH) -> str:
+    """Return human-readable active storage backend label."""
+    return "PostgreSQL (Supabase)" if is_postgres_mode(db_path) else "SQLite (Local)"
+
+
+def sql_placeholder(db_path: Path | str = DEFAULT_DB_PATH) -> str:
+    """Return parameter placeholder for the active SQL dialect."""
+    return "%s" if is_postgres_mode(db_path) else "?"
+
+
 def normalize_text(value: Optional[str]) -> str:
     """Normalize text for deterministic matching (lowercase, collapsed whitespace)."""
     if not value:
@@ -26,9 +53,17 @@ def normalize_text(value: Optional[str]) -> str:
 
 
 @contextmanager
-def _connect(db_path: Path | str) -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(str(db_path))
-    conn.row_factory = sqlite3.Row
+def open_connection(db_path: Path | str = DEFAULT_DB_PATH) -> Iterator[object]:
+    """Open and cleanly close a PostgreSQL or SQLite connection."""
+    if is_postgres_mode(db_path):
+        import psycopg
+        from psycopg.rows import dict_row
+
+        conn = psycopg.connect(_get_database_url(), row_factory=dict_row)
+    else:
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+
     try:
         yield conn
         conn.commit()
@@ -41,7 +76,31 @@ def _connect(db_path: Path | str) -> Iterator[sqlite3.Connection]:
 
 def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     """Create the audit_log table if it does not already exist."""
-    with _connect(db_path) as conn:
+    if is_postgres_mode(db_path):
+        with open_connection(db_path) as conn:
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS audit_log (
+                    id SERIAL PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    vendor_name TEXT,
+                    invoice_number TEXT,
+                    total DOUBLE PRECISION,
+                    currency TEXT,
+                    extracted_json TEXT NOT NULL,
+                    deterministic_reasons TEXT NOT NULL,
+                    latency_ms DOUBLE PRECISION NOT NULL,
+                    status TEXT NOT NULL,
+                    batch_id TEXT,
+                    reviewer_note TEXT,
+                    reviewed_at TEXT,
+                    cited_clauses TEXT
+                )
+                """
+            )
+        return
+
+    with open_connection(db_path) as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS audit_log (
@@ -77,14 +136,14 @@ def find_duplicate(
     batch_id: Optional[str] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> Optional[str]:
-    """Check audit.db for a duplicate vendor+invoice_number or batch vendor+total."""
+    """Check audit_log for a duplicate vendor+invoice_number or batch vendor+total."""
     init_db(db_path)
     norm_vendor = normalize_text(vendor_name)
     norm_inv = normalize_text(invoice_number)
     if not norm_vendor:
         return None
 
-    with _connect(db_path) as conn:
+    with open_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT id, vendor_name, invoice_number, total, batch_id
@@ -133,16 +192,18 @@ def log_audit_record(
     timestamp = datetime.now(timezone.utc).isoformat()
     reasons_json = json.dumps(deterministic_reasons)
     cited_json = json.dumps(cited_clauses or [])
+    ph = sql_placeholder(db_path)
+    returning = " RETURNING id" if is_postgres_mode(db_path) else ""
 
-    with _connect(db_path) as conn:
+    with open_connection(db_path) as conn:
         cursor = conn.execute(
-            """
+            f"""
             INSERT INTO audit_log (
                 timestamp, vendor_name, invoice_number, total, currency,
                 extracted_json, deterministic_reasons, latency_ms, status, batch_id,
                 cited_clauses
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}){returning}
             """,
             (
                 timestamp,
@@ -158,13 +219,15 @@ def log_audit_record(
                 cited_json,
             ),
         )
+        if is_postgres_mode(db_path):
+            return int(cursor.fetchone()["id"])
         return int(cursor.lastrowid)
 
 
 def get_pending_reviews(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
     """Return all audit_log records currently in PENDING_HUMAN_REVIEW status."""
     init_db(db_path)
-    with _connect(db_path) as conn:
+    with open_connection(db_path) as conn:
         rows = conn.execute(
             """
             SELECT * FROM audit_log
@@ -173,6 +236,27 @@ def get_pending_reviews(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
             """
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def get_all_audit_records(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
+    """Return all audit_log records ordered newest-first."""
+    init_db(db_path)
+    with open_connection(db_path) as conn:
+        rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchall()
+    return [dict(row) for row in rows]
+
+
+def get_audit_record_by_id(
+    record_id: int, db_path: Path | str = DEFAULT_DB_PATH
+) -> Optional[dict]:
+    """Return a single audit_log row by ID, or None if not found."""
+    init_db(db_path)
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
+        row = conn.execute(
+            f"SELECT * FROM audit_log WHERE id = {ph}", (record_id,)
+        ).fetchone()
+    return dict(row) if row is not None else None
 
 
 def record_human_decision(
@@ -192,12 +276,13 @@ def record_human_decision(
 
     init_db(db_path)
     reviewed_at = datetime.now(timezone.utc).isoformat()
-    with _connect(db_path) as conn:
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
         conn.execute(
-            """
+            f"""
             UPDATE audit_log
-            SET status = ?, reviewer_note = ?, reviewed_at = ?
-            WHERE id = ?
+            SET status = {ph}, reviewer_note = {ph}, reviewed_at = {ph}
+            WHERE id = {ph}
             """,
             (new_status, note.strip(), reviewed_at, record_id),
         )

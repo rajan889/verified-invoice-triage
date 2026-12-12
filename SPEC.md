@@ -154,3 +154,24 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 5. **UI Support (`app.py`):**
    - Add a **Vendor Contracts** management tab/view allowing operators to paste/save synthetic vendor contracts and click `"Load Sample Contracts"` (seeding 2 realistic synthetic vendor rate cards for immediate testing).
    - Display cited contract clauses in Tab 1 triage results and Tab 2 HITL review details.
+
+---
+
+## 11. Cloud PostgreSQL Persistence & Custom Python MCP Server
+
+1. **Dual-Mode Database Layer (`db.py` & `rag_store.py`):**
+   - Read `DATABASE_URL` from `os.getenv("DATABASE_URL")` (or `st.secrets["DATABASE_URL"]` when available in Streamlit).
+   - When `DATABASE_URL` is set (Supabase PostgreSQL Session Pooler), connect using `psycopg[binary]`, auto-create `audit_log` and `contract_chunks` tables (`CREATE TABLE IF NOT EXISTS`) on startup, handle PostgreSQL SQL syntax (`SERIAL PRIMARY KEY`, `%s` placeholders, `RETURNING id`), and always close connections in `try/finally` or `with` blocks so Session Pooler slots never leak.
+   - When `DATABASE_URL` is unset or empty (or when a custom local test `db_path` is supplied), automatically fall back to local SQLite (`audit.db` or custom test path) so offline unit tests stay fast and require zero network calls.
+
+2. **Custom Python MCP Server (`mcp_server.py`):**
+   - Built using the official `mcp` Python SDK (`FastMCP` over `stdio`), reusing `db.py` and `rag_store.py`.
+   - Expose 4 permission-scoped tools:
+     1. `list_pending_invoices()` (read-only): returns all `PENDING_HUMAN_REVIEW` invoices with `id`, `vendor_name`, `invoice_number`, `total`, `status`, and `reasons`.
+     2. `get_audit_kpis()` (read-only): returns total processed count, status breakdown counts, and total approved amount.
+     3. `search_vendor_contracts(vendor_name: str, query: str)` (read-only): vendor-isolated lookup returning top matching contract clauses for that vendor only.
+     4. `review_invoice_decision(invoice_id: int, decision: str, reviewer_note: str, human_confirmed: bool = False)` (controlled write tool): rejects unless `human_confirmed is True` and `decision` is strictly `"HUMAN_APPROVED"` or `"HUMAN_REJECTED"`, updating the audit status and recording `reviewer_note`.
+
+3. **Dependencies & Hygiene:**
+   - Add the Postgres driver and `mcp` package cleanly to `requirements.txt`.
+   - Keep `.env`, `DATABASE_URL`, and `GEMINI_API_KEY` completely out of Git.
