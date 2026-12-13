@@ -175,3 +175,29 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 3. **Dependencies & Hygiene:**
    - Add the Postgres driver and `mcp` package cleanly to `requirements.txt`.
    - Keep `.env`, `DATABASE_URL`, and `GEMINI_API_KEY` completely out of Git.
+
+---
+
+## 12. LangGraph Multi-Agent Orchestration & Checkpointing
+
+1. **Lean Typed State Schema (`InvoiceGraphState`):**
+   - Store only lightweight, serializable primitives/dicts/lists: `input_mode` (`"text"` or `"file"`), `raw_text`, `file_name`, `file_mime`, `vendor_hint`, `extracted_invoice` (`dict`), `contract_clauses` (`list` of `dict`), `audit_result` (`dict`), `audit_id` (`int | None`), `dispute_draft` (`str | None`), `human_decision` (`str | None`), `reviewer_note` (`str | None`), `thread_id` (`str`), and `trace_steps` (`list` of `str`).
+   - Never store raw PDF/image bytes in graph state so Supabase checkpoint writes stay fast and small.
+
+2. **Specialist Nodes & Conditional Routing (`graph_pipeline.py`):**
+   - `intake_extract`: Runs `extractor.py` to produce structured invoice JSON and appends `"intake_extract"` to `trace_steps`. Conditional edge checks `rag_store.py` for existing contract chunks for the extracted vendor—routes to `contract_research` if chunks exist, otherwise skips directly to `deterministic_audit`.
+   - `contract_research`: Retrieves top-3 vendor-isolated contract clauses via `rag_store.py` and appends `"contract_research"` to `trace_steps`.
+   - `deterministic_audit`: Runs `verifier.py`, persists the `audit_log` row in `db.py` **before** any human interrupt (preventing duplicate DB rows on resume), stores `audit_id` in state, and appends `"deterministic_audit"` to `trace_steps`. Conditional edge routes to:
+     - `dispute_drafter` if status is `PENDING_HUMAN_REVIEW` and math/contract discrepancy reasons exist,
+     - `human_review_gate` if status is `PENDING_HUMAN_REVIEW` without draftable discrepancy reasons,
+     - `END` if status is `AUTO_APPROVE` or `REJECT`.
+   - `dispute_drafter`: Generates a concise, factual vendor dispute draft citing the exact math discrepancy or `[contract_id / clause_id]` rate mismatch (using deterministic template fallback if offline/quota-limited), persists/attaches the draft, appends `"dispute_drafter"` to `trace_steps`, and routes to `human_review_gate`.
+   - `human_review_gate`: Calls LangGraph `interrupt(...)` with `audit_id`, `vendor_name`, `invoice_number`, `reasons`, and `dispute_draft` so execution pauses cleanly. When resumed via `Command(resume={"decision": ..., "reviewer_note": ...})`, updates `audit_log` in `db.py` to `HUMAN_APPROVED` or `HUMAN_REJECTED` with `reviewer_note` and routes to `END`.
+
+3. **Dual-Mode Checkpointer & Runtime Safety:**
+   - Use `PostgresSaver` (`langgraph-checkpoint-postgres`) when `DATABASE_URL` is active (running `.setup()` safely and closing connections cleanly so Supabase Session Pooler slots never leak), and `InMemorySaver` when `DATABASE_URL` is unset or in offline tests.
+   - Set `LANGGRAPH_STRICT_MSGPACK=true` and `recursion_limit=25`.
+
+4. **UI, CLI & Dependency Integration:**
+   - Wire `graph_pipeline.py` into `app.py` (Tab 1 displays the execution `trace_steps` path and `dispute_draft`; Tab 2 Approve/Reject resumes the paused `thread_id` cleanly and keeps `audit_log` synchronized even for legacy non-graph rows) and `main.py`.
+   - Pin `langgraph` and `langgraph-checkpoint-postgres` cleanly in `requirements.txt`.

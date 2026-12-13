@@ -94,10 +94,16 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                     batch_id TEXT,
                     reviewer_note TEXT,
                     reviewed_at TEXT,
-                    cited_clauses TEXT
+                    cited_clauses TEXT,
+                    thread_id TEXT,
+                    dispute_draft TEXT
                 )
                 """
             )
+            for col_name in ("cited_clauses", "thread_id", "dispute_draft"):
+                conn.execute(
+                    f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col_name} TEXT"
+                )
         return
 
     with open_connection(db_path) as conn:
@@ -117,7 +123,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 batch_id TEXT,
                 reviewer_note TEXT,
                 reviewed_at TEXT,
-                cited_clauses TEXT
+                cited_clauses TEXT,
+                thread_id TEXT,
+                dispute_draft TEXT
             )
             """
         )
@@ -125,8 +133,9 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             row["name"]
             for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
         }
-        if "cited_clauses" not in existing_cols:
-            conn.execute("ALTER TABLE audit_log ADD COLUMN cited_clauses TEXT")
+        for col_name in ("cited_clauses", "thread_id", "dispute_draft"):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col_name} TEXT")
 
 
 def find_duplicate(
@@ -185,6 +194,8 @@ def log_audit_record(
     status: AuditStatus,
     batch_id: Optional[str] = None,
     cited_clauses: Optional[list[dict]] = None,
+    thread_id: Optional[str] = None,
+    dispute_draft: Optional[str] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Insert a processed invoice record into audit_log and return its row ID."""
@@ -201,9 +212,9 @@ def log_audit_record(
             INSERT INTO audit_log (
                 timestamp, vendor_name, invoice_number, total, currency,
                 extracted_json, deterministic_reasons, latency_ms, status, batch_id,
-                cited_clauses
+                cited_clauses, thread_id, dispute_draft
             )
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}){returning}
+            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}){returning}
             """,
             (
                 timestamp,
@@ -217,11 +228,28 @@ def log_audit_record(
                 status,
                 batch_id,
                 cited_json,
+                thread_id,
+                dispute_draft,
             ),
         )
         if is_postgres_mode(db_path):
             return int(cursor.fetchone()["id"])
         return int(cursor.lastrowid)
+
+
+def update_audit_dispute_draft(
+    record_id: int,
+    dispute_draft: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> None:
+    """Attach a generated vendor dispute draft to an existing audit_log record."""
+    init_db(db_path)
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
+        conn.execute(
+            f"UPDATE audit_log SET dispute_draft = {ph} WHERE id = {ph}",
+            (dispute_draft, record_id),
+        )
 
 
 def get_pending_reviews(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:

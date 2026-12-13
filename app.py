@@ -4,17 +4,16 @@ import csv
 import io
 import json
 import os
-import time
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, Optional
+from unittest.mock import patch
 
 import streamlit as st
 from dotenv import load_dotenv
 
 from db import (
     DEFAULT_DB_PATH,
-    find_duplicate,
     get_all_audit_records,
     get_audit_record_by_id,
     get_pending_reviews,
@@ -24,25 +23,18 @@ from db import (
     record_human_decision,
 )
 from extractor import (
-    ExtractionUnavailableError,
     InvoiceExtraction,
     extract_invoice,
     extract_invoice_from_bytes,
 )
+from graph_pipeline import resume_human_review, run_triage_graph
 from rag_store import (
-    has_vendor_contract,
     ingest_contract,
     init_contract_store,
     list_contract_chunks,
-    retrieve_contract_clauses,
     seed_sample_contracts,
 )
-from verifier import (
-    VerificationResult,
-    detect_prompt_injection,
-    verify_contract_clauses,
-    verify_invoice,
-)
+from verifier import VerificationResult
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_SESSION_RUNS = 10
@@ -126,104 +118,34 @@ def _run_triage_pipeline(
     raw_text: Optional[str] = None,
     file_bytes: Optional[bytes] = None,
     mime_type: Optional[str] = None,
+    file_name: Optional[str] = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> tuple[InvoiceExtraction, VerificationResult, str, float, int]:
-    """Execute pre-LLM injection check, extraction, verification, duplicate check, and DB save."""
+    """Execute LangGraph triage workflow and return extracted data, result, status, latency, and ID."""
     _ensure_runtime_config()
-    start = time.perf_counter()
-
-    if file_bytes is not None and mime_type is not None:
-        try:
-            extracted = extract_invoice_from_bytes(file_bytes, mime_type)
-            result = verify_invoice(extracted)
-        except ExtractionUnavailableError:
-            extracted = InvoiceExtraction()
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=["Extraction unavailable after API retries"],
-            )
-    else:
-        text_input = raw_text or ""
-        injection_hit = detect_prompt_injection(text_input)
-        if injection_hit:
-            extracted = InvoiceExtraction(has_suspicious_instructions=True)
-            result = VerificationResult(decision="REJECT", reasons=[injection_hit])
-        else:
-            try:
-                extracted = extract_invoice(text_input)
-                result = verify_invoice(extracted, raw_text=text_input)
-            except ExtractionUnavailableError:
-                extracted = InvoiceExtraction()
-                result = VerificationResult(
-                    decision="NEEDS_HUMAN_REVIEW",
-                    reasons=["Extraction unavailable after API retries"],
-                )
-
-    if result.decision != "REJECT":
-        dup_reason = find_duplicate(
-            vendor_name=extracted.vendor_name,
-            invoice_number=extracted.invoice_number,
-            total=extracted.total,
+    with (
+        patch("graph_pipeline.extract_invoice", extract_invoice),
+        patch("graph_pipeline.extract_invoice_from_bytes", extract_invoice_from_bytes),
+    ):
+        state = run_triage_graph(
+            raw_text=raw_text or "",
+            file_bytes=file_bytes,
+            file_name=file_name,
+            file_mime=mime_type,
             db_path=db_path,
         )
-        if dup_reason:
-            extra = result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=[dup_reason, *extra],
-            )
 
-    if (
-        result.decision != "REJECT"
-        and extracted.vendor_name
-        and has_vendor_contract(extracted.vendor_name, db_path=db_path)
-    ):
-        clauses_by_item = [
-            retrieve_contract_clauses(
-                extracted.vendor_name,
-                item.description or "",
-                top_k=3,
-                db_path=db_path,
-            )
-            for item in extracted.line_items
-        ]
-        contract_flags, cited_clauses = verify_contract_clauses(
-            extracted, clauses_by_item
-        )
-        if contract_flags:
-            base_reasons = (
-                result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
-            )
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=[*base_reasons, *contract_flags],
-                cited_clauses=cited_clauses,
-            )
-        else:
-            result = VerificationResult(
-                decision=result.decision,
-                reasons=result.reasons,
-                cited_clauses=cited_clauses,
-            )
+    extracted = InvoiceExtraction(**state["extracted_invoice"])
+    audit = state["audit_result"]
+    result = VerificationResult(
+        decision=audit["decision"],
+        reasons=audit["reasons"],
+        cited_clauses=audit.get("cited_clauses", []),
+    )
+    audit_status = audit["audit_status"]
+    latency_ms = float(audit.get("latency_ms", 0.0))
+    record_id = int(state["audit_id"])
 
-    audit_status = (
-        "PENDING_HUMAN_REVIEW"
-        if result.decision == "NEEDS_HUMAN_REVIEW"
-        else result.decision
-    )
-    latency_ms = round((time.perf_counter() - start) * 1000, 2)
-    record_id = log_audit_record(
-        vendor_name=extracted.vendor_name,
-        invoice_number=extracted.invoice_number,
-        total=extracted.total,
-        currency=extracted.currency,
-        extracted_json=extracted.model_dump_json(),
-        deterministic_reasons=result.reasons,
-        latency_ms=latency_ms,
-        status=audit_status,  # type: ignore[arg-type]
-        cited_clauses=result.cited_clauses,
-        db_path=db_path,
-    )
     persisted = _fetch_audit_record_by_id(record_id, db_path=db_path)
     if persisted is not None:
         audit_status = persisted["status"]
@@ -236,6 +158,12 @@ def _run_triage_pipeline(
                 reasons=persisted_reasons,
                 cited_clauses=result.cited_clauses,
             )
+
+    st.session_state["last_graph_meta"] = {
+        "trace_steps": state.get("trace_steps", []),
+        "dispute_draft": state.get("dispute_draft"),
+        "thread_id": state.get("thread_id"),
+    }
     return extracted, result, audit_status, latency_ms, record_id
 
 
@@ -414,9 +342,12 @@ def _render_triage_tab() -> None:
                     try:
                         extracted, result, audit_status, latency_ms, record_id = (
                             _run_triage_pipeline(
-                                file_bytes=file_bytes, mime_type=mime_type
+                                file_bytes=file_bytes,
+                                mime_type=mime_type,
+                                file_name=uploaded_file.name,
                             )
                         )
+                        graph_meta = st.session_state.get("last_graph_meta", {})
                         st.session_state["last_triage"] = {
                             "extracted": extracted.model_dump(),
                             "decision": result.decision,
@@ -425,6 +356,8 @@ def _render_triage_tab() -> None:
                             "cited_clauses": result.cited_clauses,
                             "latency_ms": latency_ms,
                             "record_id": record_id,
+                            "trace_steps": graph_meta.get("trace_steps", []),
+                            "dispute_draft": graph_meta.get("dispute_draft"),
                         }
                     except Exception as exc:
                         st.error(f"Triage failed: {exc}")
@@ -444,6 +377,7 @@ def _render_triage_tab() -> None:
                     extracted, result, audit_status, latency_ms, record_id = (
                         _run_triage_pipeline(raw_text=raw_text)
                     )
+                    graph_meta = st.session_state.get("last_graph_meta", {})
                     st.session_state["last_triage"] = {
                         "extracted": extracted.model_dump(),
                         "decision": result.decision,
@@ -452,6 +386,8 @@ def _render_triage_tab() -> None:
                         "cited_clauses": result.cited_clauses,
                         "latency_ms": latency_ms,
                         "record_id": record_id,
+                        "trace_steps": graph_meta.get("trace_steps", []),
+                        "dispute_draft": graph_meta.get("dispute_draft"),
                     }
                 except Exception as exc:
                     st.error(f"Triage failed: {exc}")
@@ -485,6 +421,20 @@ def _render_triage_tab() -> None:
                 f"- `[{clause['contract_id']} / {clause['clause_id']}]` "
                 f"{clause['chunk_text']}"
             )
+
+    trace_steps = last.get("trace_steps") or []
+    if trace_steps:
+        st.caption(f"LangGraph Trace: `{' -> '.join(trace_steps)}`")
+
+    if last.get("dispute_draft"):
+        st.markdown("**Vendor Dispute Draft**")
+        st.text_area(
+            "Generated Dispute Draft",
+            value=last["dispute_draft"],
+            height=140,
+            disabled=True,
+            key="tab1_dispute_draft",
+        )
 
     line_items = last["extracted"].get("line_items") or []
     if line_items:
@@ -536,6 +486,16 @@ def _render_review_tab() -> None:
                 f"{clause['chunk_text']}"
             )
 
+    if selected.get("dispute_draft"):
+        st.markdown("**Vendor Dispute Draft**")
+        st.text_area(
+            "Generated Dispute Draft",
+            value=selected["dispute_draft"],
+            height=130,
+            disabled=True,
+            key=f"draft_{selected_id}",
+        )
+
     with st.expander("View Extracted JSON", expanded=True):
         st.json(json.loads(selected["extracted_json"]))
 
@@ -545,14 +505,29 @@ def _render_review_tab() -> None:
         placeholder="e.g., Verified against signed SOW",
     )
 
+    def _apply_review(decision_label: str) -> None:
+        thread_id = selected.get("thread_id")
+        if thread_id:
+            try:
+                resume_human_review(
+                    thread_id=thread_id,
+                    decision=decision_label,
+                    reviewer_note=note,
+                    db_path=DEFAULT_DB_PATH,
+                )
+                return
+            except Exception:
+                pass
+        record_human_decision(selected_id, decision_label, note, db_path=DEFAULT_DB_PATH)
+
     b1, b2 = st.columns(2)
     if b1.button("Approve", type="primary", use_container_width=True):
-        record_human_decision(selected_id, "approve", note, db_path=DEFAULT_DB_PATH)
+        _apply_review("HUMAN_APPROVED")
         st.success(f"Record #{selected_id} marked HUMAN_APPROVED.")
         st.rerun()
 
     if b2.button("Reject", use_container_width=True):
-        record_human_decision(selected_id, "reject", note, db_path=DEFAULT_DB_PATH)
+        _apply_review("HUMAN_REJECTED")
         st.error(f"Record #{selected_id} marked HUMAN_REJECTED.")
         st.rerun()
 

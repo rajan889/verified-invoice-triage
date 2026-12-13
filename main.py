@@ -2,26 +2,19 @@
 
 import json
 import sys
-import time
 from pathlib import Path
 from typing import Optional
+from unittest.mock import patch
 
 from db import (
     DEFAULT_DB_PATH,
     AuditStatus,
-    find_duplicate,
     get_pending_reviews,
-    log_audit_record,
     record_human_decision,
 )
-from extractor import ExtractionUnavailableError, InvoiceExtraction, extract_invoice
-from rag_store import has_vendor_contract, retrieve_contract_clauses
-from verifier import (
-    VerificationResult,
-    detect_prompt_injection,
-    verify_contract_clauses,
-    verify_invoice,
-)
+from extractor import InvoiceExtraction, extract_invoice
+from graph_pipeline import run_triage_graph
+from verifier import VerificationResult
 
 SAMPLE_INVOICE = """
 SYNTHETIC VENDOR CO.
@@ -51,89 +44,23 @@ def triage_invoice(
     db_path: Path | str = DEFAULT_DB_PATH,
     batch_id: Optional[str] = None,
 ) -> tuple[InvoiceExtraction, VerificationResult, float, int]:
-    """Run AI extraction, deterministic verification, duplicate check, and audit logging."""
-    start = time.perf_counter()
-
-    injection_hit = detect_prompt_injection(raw_text)
-    if injection_hit:
-        extracted = InvoiceExtraction(has_suspicious_instructions=True)
-        result = VerificationResult(decision="REJECT", reasons=[injection_hit])
-    else:
-        try:
-            extracted = extract_invoice(raw_text)
-            result = verify_invoice(extracted, raw_text=raw_text)
-        except ExtractionUnavailableError:
-            extracted = InvoiceExtraction()
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=["Extraction unavailable after API retries"],
-            )
-
-    if result.decision != "REJECT":
-        dup_reason = find_duplicate(
-            vendor_name=extracted.vendor_name,
-            invoice_number=extracted.invoice_number,
-            total=extracted.total,
-            batch_id=batch_id,
+    """Run AI extraction, deterministic verification, duplicate check, and audit logging via LangGraph."""
+    with patch("graph_pipeline.extract_invoice", extract_invoice):
+        state = run_triage_graph(
+            raw_text=raw_text,
             db_path=db_path,
+            batch_id=batch_id,
         )
-        if dup_reason:
-            extra_reasons = (
-                result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
-            )
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=[dup_reason, *extra_reasons],
-            )
 
-    if (
-        result.decision != "REJECT"
-        and extracted.vendor_name
-        and has_vendor_contract(extracted.vendor_name, db_path=db_path)
-    ):
-        clauses_by_item = [
-            retrieve_contract_clauses(
-                extracted.vendor_name,
-                item.description or "",
-                top_k=3,
-                db_path=db_path,
-            )
-            for item in extracted.line_items
-        ]
-        contract_flags, cited_clauses = verify_contract_clauses(
-            extracted, clauses_by_item
-        )
-        if contract_flags:
-            base_reasons = (
-                result.reasons if result.decision == "NEEDS_HUMAN_REVIEW" else []
-            )
-            result = VerificationResult(
-                decision="NEEDS_HUMAN_REVIEW",
-                reasons=[*base_reasons, *contract_flags],
-                cited_clauses=cited_clauses,
-            )
-        else:
-            result = VerificationResult(
-                decision=result.decision,
-                reasons=result.reasons,
-                cited_clauses=cited_clauses,
-            )
-
-    latency_ms = round((time.perf_counter() - start) * 1000, 2)
-    audit_status = _to_audit_status(result.decision)
-    record_id = log_audit_record(
-        vendor_name=extracted.vendor_name,
-        invoice_number=extracted.invoice_number,
-        total=extracted.total,
-        currency=extracted.currency,
-        extracted_json=extracted.model_dump_json(),
-        deterministic_reasons=result.reasons,
-        latency_ms=latency_ms,
-        status=audit_status,
-        batch_id=batch_id,
-        cited_clauses=result.cited_clauses,
-        db_path=db_path,
+    extracted = InvoiceExtraction(**state["extracted_invoice"])
+    audit = state["audit_result"]
+    result = VerificationResult(
+        decision=audit["decision"],
+        reasons=audit["reasons"],
+        cited_clauses=audit.get("cited_clauses", []),
     )
+    latency_ms = float(audit.get("latency_ms", 0.0))
+    record_id = int(state["audit_id"])
     return extracted, result, latency_ms, record_id
 
 
