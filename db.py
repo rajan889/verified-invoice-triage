@@ -96,11 +96,18 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                     reviewed_at TEXT,
                     cited_clauses TEXT,
                     thread_id TEXT,
-                    dispute_draft TEXT
+                    dispute_draft TEXT,
+                    dispatch_status TEXT
                 )
                 """
             )
-            for col_name in ("cited_clauses", "thread_id", "dispute_draft"):
+            for col_name in (
+                "cited_clauses",
+                "thread_id",
+                "dispute_draft",
+                "batch_id",
+                "dispatch_status",
+            ):
                 conn.execute(
                     f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col_name} TEXT"
                 )
@@ -125,7 +132,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 reviewed_at TEXT,
                 cited_clauses TEXT,
                 thread_id TEXT,
-                dispute_draft TEXT
+                dispute_draft TEXT,
+                dispatch_status TEXT
             )
             """
         )
@@ -133,7 +141,13 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             row["name"]
             for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
         }
-        for col_name in ("cited_clauses", "thread_id", "dispute_draft"):
+        for col_name in (
+            "cited_clauses",
+            "thread_id",
+            "dispute_draft",
+            "batch_id",
+            "dispatch_status",
+        ):
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col_name} TEXT")
 
@@ -249,6 +263,21 @@ def update_audit_dispute_draft(
         conn.execute(
             f"UPDATE audit_log SET dispute_draft = {ph} WHERE id = {ph}",
             (dispute_draft, record_id),
+        )
+
+
+def update_dispatch_status(
+    audit_id: int,
+    dispatch_status: str,
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> None:
+    """Persist outbound dispute dispatch status (DRY_RUN, SENT, or FAILED)."""
+    init_db(db_path)
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
+        conn.execute(
+            f"UPDATE audit_log SET dispatch_status = {ph} WHERE id = {ph}",
+            (dispatch_status, audit_id),
         )
 
 

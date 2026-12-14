@@ -56,6 +56,7 @@ class InvoiceGraphState(TypedDict):
     dispute_draft: Optional[str]
     human_decision: Optional[str]
     reviewer_note: Optional[str]
+    batch_id: Optional[str]
     thread_id: str
     trace_steps: list[str]
 
@@ -140,7 +141,7 @@ def _deterministic_audit_node(
     state: InvoiceGraphState, config: RunnableConfig
 ) -> dict[str, Any]:
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
-    batch_id = _cfg_value(config, "batch_id")
+    batch_id = state.get("batch_id") or _cfg_value(config, "batch_id")
     started_at = _cfg_value(config, "started_at")
 
     extracted = InvoiceExtraction(**state["extracted_invoice"])
@@ -400,6 +401,7 @@ def run_triage_graph(
         "dispute_draft": None,
         "human_decision": None,
         "reviewer_note": None,
+        "batch_id": batch_id,
         "thread_id": tid,
         "trace_steps": [],
     }

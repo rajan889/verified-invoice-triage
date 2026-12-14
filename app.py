@@ -4,6 +4,7 @@ import csv
 import io
 import json
 import os
+import uuid
 from collections.abc import MutableMapping
 from pathlib import Path
 from typing import Any, Optional
@@ -21,6 +22,7 @@ from db import (
     init_db,
     log_audit_record,
     record_human_decision,
+    update_dispatch_status,
 )
 from extractor import (
     InvoiceExtraction,
@@ -28,6 +30,7 @@ from extractor import (
     extract_invoice_from_bytes,
 )
 from graph_pipeline import resume_human_review, run_triage_graph
+from notifier import dispatch_dispute
 from rag_store import (
     ingest_contract,
     init_contract_store,
@@ -37,6 +40,7 @@ from rag_store import (
 from verifier import VerificationResult
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_BATCH_FILES = 5
 MAX_SESSION_RUNS = 10
 MIME_BY_SUFFIX = {
     ".pdf": "application/pdf",
@@ -101,9 +105,9 @@ SAMPLES = {
 
 
 def _ensure_runtime_config() -> None:
-    """Load GEMINI_API_KEY and DATABASE_URL from .env/os.environ or Streamlit st.secrets."""
+    """Load GEMINI_API_KEY, DATABASE_URL, and ESCALATION_WEBHOOK_URL."""
     load_dotenv(override=False)
-    for key in ("GEMINI_API_KEY", "DATABASE_URL"):
+    for key in ("GEMINI_API_KEY", "DATABASE_URL", "ESCALATION_WEBHOOK_URL"):
         if os.getenv(key):
             continue
         try:
@@ -114,11 +118,17 @@ def _ensure_runtime_config() -> None:
             pass
 
 
+def validate_batch_size(file_count: int) -> bool:
+    """Return True if batch file count is within the 5-file cap."""
+    return file_count <= MAX_BATCH_FILES
+
+
 def _run_triage_pipeline(
     raw_text: Optional[str] = None,
     file_bytes: Optional[bytes] = None,
     mime_type: Optional[str] = None,
     file_name: Optional[str] = None,
+    batch_id: Optional[str] = None,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> tuple[InvoiceExtraction, VerificationResult, str, float, int]:
     """Execute LangGraph triage workflow and return extracted data, result, status, latency, and ID."""
@@ -132,6 +142,7 @@ def _run_triage_pipeline(
             file_bytes=file_bytes,
             file_name=file_name,
             file_mime=mime_type,
+            batch_id=batch_id,
             db_path=db_path,
         )
 
@@ -297,10 +308,11 @@ def _render_triage_tab() -> None:
         st.session_state["invoice_input"] = SAMPLES["Clean Invoice"]
     st.session_state.setdefault("session_runs", 0)
 
-    uploaded_file = st.file_uploader(
-        "Upload Invoice PDF or Image (max 10 MB)",
+    uploaded_files = st.file_uploader(
+        "Upload Invoice PDF(s) or Image(s) (max 5 files, 10 MB each)",
         type=["pdf", "png", "jpg", "jpeg"],
-        help="Optional: upload a PDF or image invoice, or paste raw text below.",
+        accept_multiple_files=True,
+        help="Optional: upload up to 5 PDF or image invoices for sequential batch triage, or paste raw text below.",
     )
 
     col1, col2, col3 = st.columns(3)
@@ -318,49 +330,132 @@ def _render_triage_tab() -> None:
     )
 
     if st.button("Run Triage", type="primary"):
-        if uploaded_file is not None:
-            file_bytes = uploaded_file.getvalue()
-            if len(file_bytes) > MAX_UPLOAD_BYTES:
+        if uploaded_files:
+            if not validate_batch_size(len(uploaded_files)):
                 st.warning(
-                    "Uploaded file exceeds the 10 MB limit. "
-                    "Please upload a smaller PDF or image."
+                    f"Too many files selected ({len(uploaded_files)}). "
+                    f"Maximum {MAX_BATCH_FILES} files allowed per batch."
                 )
-            elif not has_session_quota(st.session_state):
-                st.info(
-                    "You have reached the 10-run session demo limit. "
-                    "Please reach out for a custom pilot test."
-                )
-            else:
-                increment_session_runs(st.session_state)
-                suffix = Path(uploaded_file.name).suffix.lower()
-                mime_type = uploaded_file.type or MIME_BY_SUFFIX.get(
-                    suffix, "application/octet-stream"
-                )
-                with st.spinner(
-                    "Running Gemini multimodal extraction and deterministic rules..."
-                ):
-                    try:
-                        extracted, result, audit_status, latency_ms, record_id = (
-                            _run_triage_pipeline(
-                                file_bytes=file_bytes,
-                                mime_type=mime_type,
-                                file_name=uploaded_file.name,
+            elif len(uploaded_files) == 1:
+                uploaded_file = uploaded_files[0]
+                file_bytes = uploaded_file.getvalue()
+                if len(file_bytes) > MAX_UPLOAD_BYTES:
+                    st.warning(
+                        "Uploaded file exceeds the 10 MB limit. "
+                        "Please upload a smaller PDF or image."
+                    )
+                elif not has_session_quota(st.session_state):
+                    st.info(
+                        "You have reached the 10-run session demo limit. "
+                        "Please reach out for a custom pilot test."
+                    )
+                else:
+                    increment_session_runs(st.session_state)
+                    suffix = Path(uploaded_file.name).suffix.lower()
+                    mime_type = uploaded_file.type or MIME_BY_SUFFIX.get(
+                        suffix, "application/octet-stream"
+                    )
+                    with st.spinner(
+                        "Running Gemini multimodal extraction and deterministic rules..."
+                    ):
+                        try:
+                            extracted, result, audit_status, latency_ms, record_id = (
+                                _run_triage_pipeline(
+                                    file_bytes=file_bytes,
+                                    mime_type=mime_type,
+                                    file_name=uploaded_file.name,
+                                )
                             )
+                            graph_meta = st.session_state.get("last_graph_meta", {})
+                            st.session_state.pop("last_batch", None)
+                            st.session_state["last_triage"] = {
+                                "extracted": extracted.model_dump(),
+                                "decision": result.decision,
+                                "audit_status": audit_status,
+                                "reasons": result.reasons,
+                                "cited_clauses": result.cited_clauses,
+                                "latency_ms": latency_ms,
+                                "record_id": record_id,
+                                "trace_steps": graph_meta.get("trace_steps", []),
+                                "dispute_draft": graph_meta.get("dispute_draft"),
+                            }
+                        except Exception as exc:
+                            st.error(f"Triage failed: {exc}")
+            else:
+                batch_id = f"batch-{uuid.uuid4().hex[:12]}"
+                batch_rows: list[dict] = []
+                progress = st.progress(0.0, text="Starting sequential batch triage...")
+                total_files = len(uploaded_files)
+
+                for idx, uf in enumerate(uploaded_files):
+                    file_bytes = uf.getvalue()
+                    if len(file_bytes) > MAX_UPLOAD_BYTES:
+                        batch_rows.append(
+                            {
+                                "File Name": uf.name,
+                                "Vendor": "-",
+                                "Invoice #": "-",
+                                "Status": "SKIPPED (>10 MB)",
+                                "Audit ID": "-",
+                                "Latency (ms)": 0.0,
+                                "Flag / Duplicate": "File exceeds 10 MB limit.",
+                            }
                         )
-                        graph_meta = st.session_state.get("last_graph_meta", {})
-                        st.session_state["last_triage"] = {
-                            "extracted": extracted.model_dump(),
-                            "decision": result.decision,
-                            "audit_status": audit_status,
-                            "reasons": result.reasons,
-                            "cited_clauses": result.cited_clauses,
-                            "latency_ms": latency_ms,
-                            "record_id": record_id,
-                            "trace_steps": graph_meta.get("trace_steps", []),
-                            "dispute_draft": graph_meta.get("dispute_draft"),
-                        }
-                    except Exception as exc:
-                        st.error(f"Triage failed: {exc}")
+                    elif not has_session_quota(st.session_state):
+                        st.info(
+                            "You have reached the 10-run session demo limit. "
+                            "Remaining batch files were skipped—please reach out for a custom pilot test."
+                        )
+                        break
+                    else:
+                        increment_session_runs(st.session_state)
+                        suffix = Path(uf.name).suffix.lower()
+                        mime_type = uf.type or MIME_BY_SUFFIX.get(
+                            suffix, "application/octet-stream"
+                        )
+                        try:
+                            extracted, result, audit_status, latency_ms, record_id = (
+                                _run_triage_pipeline(
+                                    file_bytes=file_bytes,
+                                    mime_type=mime_type,
+                                    file_name=uf.name,
+                                    batch_id=batch_id,
+                                )
+                            )
+                            flag_summary = "; ".join(result.reasons)
+                            batch_rows.append(
+                                {
+                                    "File Name": uf.name,
+                                    "Vendor": extracted.vendor_name or "N/A",
+                                    "Invoice #": extracted.invoice_number or "N/A",
+                                    "Status": audit_status,
+                                    "Audit ID": record_id,
+                                    "Latency (ms)": latency_ms,
+                                    "Flag / Duplicate": flag_summary,
+                                }
+                            )
+                        except Exception as exc:
+                            batch_rows.append(
+                                {
+                                    "File Name": uf.name,
+                                    "Vendor": "-",
+                                    "Invoice #": "-",
+                                    "Status": "ERROR",
+                                    "Audit ID": "-",
+                                    "Latency (ms)": 0.0,
+                                    "Flag / Duplicate": str(exc),
+                                }
+                            )
+                    progress.progress(
+                        (idx + 1) / total_files,
+                        text=f"Processed {idx + 1}/{total_files}: {uf.name}",
+                    )
+
+                st.session_state.pop("last_triage", None)
+                st.session_state["last_batch"] = {
+                    "batch_id": batch_id,
+                    "rows": batch_rows,
+                }
         elif not raw_text.strip():
             st.warning("Please upload a file or enter invoice text before running triage.")
         elif not has_session_quota(st.session_state):
@@ -378,6 +473,7 @@ def _render_triage_tab() -> None:
                         _run_triage_pipeline(raw_text=raw_text)
                     )
                     graph_meta = st.session_state.get("last_graph_meta", {})
+                    st.session_state.pop("last_batch", None)
                     st.session_state["last_triage"] = {
                         "extracted": extracted.model_dump(),
                         "decision": result.decision,
@@ -391,6 +487,12 @@ def _render_triage_tab() -> None:
                     }
                 except Exception as exc:
                     st.error(f"Triage failed: {exc}")
+
+    last_batch = st.session_state.get("last_batch")
+    if last_batch:
+        st.success(f"Batch `{last_batch['batch_id']}` completed ({len(last_batch['rows'])} file(s)).")
+        st.dataframe(last_batch["rows"], use_container_width=True, hide_index=True)
+        return
 
     last = st.session_state.get("last_triage")
     if not last:
@@ -447,6 +549,28 @@ def _render_triage_tab() -> None:
 
 def _render_review_tab() -> None:
     st.subheader("Human-in-the-Loop (HITL) Review Queue")
+
+    last_dispatch = st.session_state.get("last_dispatch")
+    if last_dispatch:
+        d_status = last_dispatch["dispatch_status"]
+        if d_status == "SENT":
+            st.success("Outbound Dispute Dispatch: SENT")
+        elif d_status == "DRY_RUN":
+            st.info("Outbound Dispute Dispatch: DRY_RUN (no webhook configured)")
+        else:
+            st.warning(f"Outbound Dispute Dispatch: FAILED ({last_dispatch.get('error')})")
+        if last_dispatch["payload"].get("dispute_draft"):
+            st.markdown("**Copy-Ready Vendor Dispute Email**")
+            st.text_area(
+                "Vendor Dispute Email",
+                value=last_dispatch["payload"]["dispute_draft"],
+                height=130,
+                disabled=True,
+                key="last_dispatch_email",
+            )
+        with st.expander("View Outbound Dispatch JSON Payload", expanded=True):
+            st.json(last_dispatch["payload"])
+
     pending = get_pending_reviews(db_path=DEFAULT_DB_PATH)
 
     if not pending:
@@ -523,11 +647,29 @@ def _render_review_tab() -> None:
     b1, b2 = st.columns(2)
     if b1.button("Approve", type="primary", use_container_width=True):
         _apply_review("HUMAN_APPROVED")
+        st.session_state.pop("last_dispatch", None)
         st.success(f"Record #{selected_id} marked HUMAN_APPROVED.")
         st.rerun()
 
     if b2.button("Reject", use_container_width=True):
         _apply_review("HUMAN_REJECTED")
+        dispatch_res = dispatch_dispute(
+            audit_id=selected_id,
+            batch_id=selected.get("batch_id"),
+            vendor_name=selected.get("vendor_name"),
+            invoice_number=selected.get("invoice_number"),
+            total_amount=selected.get("total"),
+            currency=selected.get("currency"),
+            cited_clauses=cited_list,
+            dispute_draft=selected.get("dispute_draft"),
+            reviewer_note=note,
+        )
+        update_dispatch_status(
+            selected_id,
+            dispatch_res["dispatch_status"],
+            db_path=DEFAULT_DB_PATH,
+        )
+        st.session_state["last_dispatch"] = dispatch_res
         st.error(f"Record #{selected_id} marked HUMAN_REJECTED.")
         st.rerun()
 

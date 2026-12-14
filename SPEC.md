@@ -201,3 +201,21 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 4. **UI, CLI & Dependency Integration:**
    - Wire `graph_pipeline.py` into `app.py` (Tab 1 displays the execution `trace_steps` path and `dispute_draft`; Tab 2 Approve/Reject resumes the paused `thread_id` cleanly and keeps `audit_log` synchronized even for legacy non-graph rows) and `main.py`.
    - Pin `langgraph` and `langgraph-checkpoint-postgres` cleanly in `requirements.txt`.
+
+---
+
+## 13. Batch Invoice Triage & Human-Gated Outbound Dispatch
+
+1. **Multi-File Batch Intake & Sequential Execution (Tab 1 + `graph_pipeline.py` + `db.py`):**
+   - Allow uploading up to **5** PDF/PNG/JPG files at once in Tab 1 (`accept_multiple_files=True`), rejecting batches `> 5` files with a clear UI warning.
+   - Generate one shared UUID `batch_id` per batch upload, store optional `batch_id` on `audit_log` via non-destructive schema migration (`ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS batch_id TEXT` in PostgreSQL; `PRAGMA table_info(audit_log)` check in SQLite), and include `batch_id` in `InvoiceGraphState`.
+   - Process batch files **sequentially** (never concurrently) through `graph_pipeline.py` with a live Streamlit progress bar, checking the per-session Gemini quota cap before each file so rate limits and free-tier quotas are respected.
+   - Because each file writes its `audit_log` row immediately inside `deterministic_audit`, a second identical invoice within the same `batch_id` is automatically caught as a duplicate and routed to human review.
+   - Display a compact batch results summary table (file name, vendor, invoice #, status, audit ID, latency, and dispute/duplicate flag) after the batch completes.
+
+2. **Human-Gated Outbound Escalation (`notifier.py` + Tab 2 + `db.py`):**
+   - Never dispatch outbound notifications automatically during triage—only trigger dispatch when a human reviewer explicitly clicks **Reject** (`HUMAN_REJECTED`) in Tab 2 (`HITL Review Queue`).
+   - Build a structured dispute dispatch payload containing `audit_id`, `batch_id`, `vendor_name`, `invoice_number`, `total_amount`, `currency`, `cited_clauses`, `dispute_draft`, `reviewer_note`, and `dispatched_at` (ISO-8601 UTC).
+   - If `ESCALATION_WEBHOOK_URL` is set (via `.env` or `st.secrets`), send an HTTP POST (`Content-Type: application/json`, 10s timeout) using Python standard library `urllib.request` (zero paid services or extra dependencies) and record `SENT` (or `FAILED` with error summary) in `db.py`.
+   - If `ESCALATION_WEBHOOK_URL` is unset, record `DRY_RUN` in `db.py` without failing, and render both the copy-ready vendor dispute email text and JSON dispatch payload inside Tab 2.
+   - Add `.env.example` placeholder `ESCALATION_WEBHOOK_URL=` (optional).
