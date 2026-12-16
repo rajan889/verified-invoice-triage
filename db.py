@@ -97,19 +97,32 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                     cited_clauses TEXT,
                     thread_id TEXT,
                     dispute_draft TEXT,
-                    dispatch_status TEXT
+                    dispatch_status TEXT,
+                    model_used TEXT,
+                    prompt_tokens INTEGER,
+                    output_tokens INTEGER,
+                    total_tokens INTEGER,
+                    estimated_cost_usd DOUBLE PRECISION,
+                    node_timings_json TEXT
                 )
                 """
             )
-            for col_name in (
-                "cited_clauses",
-                "thread_id",
-                "dispute_draft",
-                "batch_id",
-                "dispatch_status",
-            ):
+            pg_migrations = (
+                ("cited_clauses", "TEXT"),
+                ("thread_id", "TEXT"),
+                ("dispute_draft", "TEXT"),
+                ("batch_id", "TEXT"),
+                ("dispatch_status", "TEXT"),
+                ("model_used", "TEXT"),
+                ("prompt_tokens", "INTEGER"),
+                ("output_tokens", "INTEGER"),
+                ("total_tokens", "INTEGER"),
+                ("estimated_cost_usd", "DOUBLE PRECISION"),
+                ("node_timings_json", "TEXT"),
+            )
+            for col_name, col_type in pg_migrations:
                 conn.execute(
-                    f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col_name} TEXT"
+                    f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
                 )
         return
 
@@ -133,7 +146,13 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 cited_clauses TEXT,
                 thread_id TEXT,
                 dispute_draft TEXT,
-                dispatch_status TEXT
+                dispatch_status TEXT,
+                model_used TEXT,
+                prompt_tokens INTEGER,
+                output_tokens INTEGER,
+                total_tokens INTEGER,
+                estimated_cost_usd REAL,
+                node_timings_json TEXT
             )
             """
         )
@@ -141,15 +160,22 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             row["name"]
             for row in conn.execute("PRAGMA table_info(audit_log)").fetchall()
         }
-        for col_name in (
-            "cited_clauses",
-            "thread_id",
-            "dispute_draft",
-            "batch_id",
-            "dispatch_status",
-        ):
+        sqlite_migrations = (
+            ("cited_clauses", "TEXT"),
+            ("thread_id", "TEXT"),
+            ("dispute_draft", "TEXT"),
+            ("batch_id", "TEXT"),
+            ("dispatch_status", "TEXT"),
+            ("model_used", "TEXT"),
+            ("prompt_tokens", "INTEGER"),
+            ("output_tokens", "INTEGER"),
+            ("total_tokens", "INTEGER"),
+            ("estimated_cost_usd", "REAL"),
+            ("node_timings_json", "TEXT"),
+        )
+        for col_name, col_type in sqlite_migrations:
             if col_name not in existing_cols:
-                conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col_name} TEXT")
+                conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col_name} {col_type}")
 
 
 def find_duplicate(
@@ -210,6 +236,12 @@ def log_audit_record(
     cited_clauses: Optional[list[dict]] = None,
     thread_id: Optional[str] = None,
     dispute_draft: Optional[str] = None,
+    model_used: Optional[str] = None,
+    prompt_tokens: int = 0,
+    output_tokens: int = 0,
+    total_tokens: int = 0,
+    estimated_cost_usd: float = 0.0,
+    node_timings: Optional[dict[str, float]] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Insert a processed invoice record into audit_log and return its row ID."""
@@ -217,6 +249,7 @@ def log_audit_record(
     timestamp = datetime.now(timezone.utc).isoformat()
     reasons_json = json.dumps(deterministic_reasons)
     cited_json = json.dumps(cited_clauses or [])
+    timings_json = json.dumps(node_timings or {})
     ph = sql_placeholder(db_path)
     returning = " RETURNING id" if is_postgres_mode(db_path) else ""
 
@@ -226,9 +259,11 @@ def log_audit_record(
             INSERT INTO audit_log (
                 timestamp, vendor_name, invoice_number, total, currency,
                 extracted_json, deterministic_reasons, latency_ms, status, batch_id,
-                cited_clauses, thread_id, dispute_draft
+                cited_clauses, thread_id, dispute_draft,
+                model_used, prompt_tokens, output_tokens, total_tokens,
+                estimated_cost_usd, node_timings_json
             )
-            VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph}){returning}
+            VALUES ({", ".join([ph] * 19)}){returning}
             """,
             (
                 timestamp,
@@ -244,11 +279,32 @@ def log_audit_record(
                 cited_json,
                 thread_id,
                 dispute_draft,
+                model_used,
+                prompt_tokens,
+                output_tokens,
+                total_tokens,
+                estimated_cost_usd,
+                timings_json,
             ),
         )
         if is_postgres_mode(db_path):
             return int(cursor.fetchone()["id"])
         return int(cursor.lastrowid)
+
+
+def update_audit_node_timings(
+    record_id: int,
+    node_timings: dict[str, float],
+    db_path: Path | str = DEFAULT_DB_PATH,
+) -> None:
+    """Update node_timings_json on an existing audit_log record."""
+    init_db(db_path)
+    ph = sql_placeholder(db_path)
+    with open_connection(db_path) as conn:
+        conn.execute(
+            f"UPDATE audit_log SET node_timings_json = {ph} WHERE id = {ph}",
+            (json.dumps(node_timings), record_id),
+        )
 
 
 def update_audit_dispute_draft(

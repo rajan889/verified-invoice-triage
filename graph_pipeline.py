@@ -22,12 +22,15 @@ from db import (
     log_audit_record,
     record_human_decision,
     update_audit_dispute_draft,
+    update_audit_node_timings,
 )
 from extractor import (
     ExtractionUnavailableError,
     InvoiceExtraction,
     extract_invoice,
     extract_invoice_from_bytes,
+    extract_invoice_from_bytes_with_telemetry,
+    extract_invoice_with_telemetry,
 )
 from rag_store import has_vendor_contract, retrieve_contract_clauses
 from verifier import (
@@ -39,6 +42,18 @@ from verifier import (
 
 DEFAULT_RECURSION_LIMIT = 25
 _MEMORY_SAVER = InMemorySaver()
+_DEFAULT_EXTRACT_INVOICE = extract_invoice
+_DEFAULT_EXTRACT_BYTES = extract_invoice_from_bytes
+
+
+def _empty_telemetry(model_used: Optional[str] = None) -> dict[str, Any]:
+    return {
+        "model_used": model_used,
+        "prompt_tokens": 0,
+        "output_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+    }
 
 
 class InvoiceGraphState(TypedDict):
@@ -59,6 +74,8 @@ class InvoiceGraphState(TypedDict):
     batch_id: Optional[str]
     thread_id: str
     trace_steps: list[str]
+    telemetry: dict[str, Any]
+    node_timings: dict[str, float]
 
 
 def _cfg_value(config: RunnableConfig, key: str, default: Any = None) -> Any:
@@ -68,14 +85,21 @@ def _cfg_value(config: RunnableConfig, key: str, default: Any = None) -> Any:
 def _intake_extract_node(
     state: InvoiceGraphState, config: RunnableConfig
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     file_bytes: Optional[bytes] = _cfg_value(config, "file_bytes")
     pre_audit: Optional[dict[str, Any]] = None
+    telemetry = _empty_telemetry()
 
     if state["input_mode"] == "file" and file_bytes is not None:
         try:
-            extracted = extract_invoice_from_bytes(
-                file_bytes, state["file_mime"] or "application/pdf"
-            )
+            if extract_invoice_from_bytes is _DEFAULT_EXTRACT_BYTES:
+                extracted, telemetry = extract_invoice_from_bytes_with_telemetry(
+                    file_bytes, state["file_mime"] or "application/pdf"
+                )
+            else:
+                extracted = extract_invoice_from_bytes(
+                    file_bytes, state["file_mime"] or "application/pdf"
+                )
         except ExtractionUnavailableError:
             extracted = InvoiceExtraction()
             pre_audit = {
@@ -88,9 +112,13 @@ def _intake_extract_node(
         if injection_hit:
             extracted = InvoiceExtraction(has_suspicious_instructions=True)
             pre_audit = {"decision": "REJECT", "reasons": [injection_hit]}
+            telemetry = _empty_telemetry("deterministic-guard")
         else:
             try:
-                extracted = extract_invoice(raw_text)
+                if extract_invoice is _DEFAULT_EXTRACT_INVOICE:
+                    extracted, telemetry = extract_invoice_with_telemetry(raw_text)
+                else:
+                    extracted = extract_invoice(raw_text)
             except ExtractionUnavailableError:
                 extracted = InvoiceExtraction()
                 pre_audit = {
@@ -98,8 +126,12 @@ def _intake_extract_node(
                     "reasons": ["Extraction unavailable after API retries"],
                 }
 
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    timings = {**state.get("node_timings", {}), "intake_extract": elapsed_ms}
     updates: dict[str, Any] = {
         "extracted_invoice": extracted.model_dump(),
+        "telemetry": telemetry,
+        "node_timings": timings,
         "trace_steps": [*state["trace_steps"], "intake_extract"],
     }
     if pre_audit is not None:
@@ -120,6 +152,7 @@ def _route_after_intake(state: InvoiceGraphState, config: RunnableConfig) -> str
 def _contract_research_node(
     state: InvoiceGraphState, config: RunnableConfig
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
     extracted = InvoiceExtraction(**state["extracted_invoice"])
     clauses_by_item = [
@@ -131,8 +164,11 @@ def _contract_research_node(
         )
         for item in extracted.line_items
     ]
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    timings = {**state.get("node_timings", {}), "contract_research": elapsed_ms}
     return {
         "contract_clauses": clauses_by_item,
+        "node_timings": timings,
         "trace_steps": [*state["trace_steps"], "contract_research"],
     }
 
@@ -140,6 +176,7 @@ def _contract_research_node(
 def _deterministic_audit_node(
     state: InvoiceGraphState, config: RunnableConfig
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
     batch_id = state.get("batch_id") or _cfg_value(config, "batch_id")
     started_at = _cfg_value(config, "started_at")
@@ -194,6 +231,9 @@ def _deterministic_audit_node(
         if result.decision == "NEEDS_HUMAN_REVIEW"
         else result.decision
     )
+    node_elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    timings = {**state.get("node_timings", {}), "deterministic_audit": node_elapsed_ms}
+    telemetry = state.get("telemetry") or _empty_telemetry()
     latency_ms = (
         round((time.perf_counter() - float(started_at)) * 1000, 2)
         if started_at is not None
@@ -211,16 +251,28 @@ def _deterministic_audit_node(
         batch_id=batch_id,
         cited_clauses=result.cited_clauses,
         thread_id=state["thread_id"],
+        model_used=telemetry.get("model_used"),
+        prompt_tokens=int(telemetry.get("prompt_tokens", 0)),
+        output_tokens=int(telemetry.get("output_tokens", 0)),
+        total_tokens=int(telemetry.get("total_tokens", 0)),
+        estimated_cost_usd=float(telemetry.get("estimated_cost_usd", 0.0)),
+        node_timings=timings,
         db_path=db_path,
     )
     return {
         "audit_id": audit_id,
+        "node_timings": timings,
         "audit_result": {
             "decision": result.decision,
             "audit_status": audit_status,
             "reasons": result.reasons,
             "cited_clauses": result.cited_clauses,
             "latency_ms": latency_ms,
+            "model_used": telemetry.get("model_used"),
+            "prompt_tokens": int(telemetry.get("prompt_tokens", 0)),
+            "output_tokens": int(telemetry.get("output_tokens", 0)),
+            "total_tokens": int(telemetry.get("total_tokens", 0)),
+            "estimated_cost_usd": float(telemetry.get("estimated_cost_usd", 0.0)),
         },
         "trace_steps": [*state["trace_steps"], "deterministic_audit"],
     }
@@ -247,6 +299,7 @@ def _route_after_audit(state: InvoiceGraphState) -> str:
 def _dispute_drafter_node(
     state: InvoiceGraphState, config: RunnableConfig
 ) -> dict[str, Any]:
+    t0 = time.perf_counter()
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
     extracted = state["extracted_invoice"]
     vendor = extracted.get("vendor_name") or "Vendor"
@@ -261,14 +314,22 @@ def _dispute_drafter_node(
         f"discrepancy(ies):\n{bullet_lines}\n\n"
         f"Please provide a corrected invoice or supporting documentation so we can complete approval."
     )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    timings = {**state.get("node_timings", {}), "dispute_drafter": elapsed_ms}
     if state.get("audit_id") is not None:
         update_audit_dispute_draft(
             record_id=int(state["audit_id"]),
             dispute_draft=draft,
             db_path=db_path,
         )
+        update_audit_node_timings(
+            record_id=int(state["audit_id"]),
+            node_timings=timings,
+            db_path=db_path,
+        )
     return {
         "dispute_draft": draft,
+        "node_timings": timings,
         "trace_steps": [*state["trace_steps"], "dispute_drafter"],
     }
 
@@ -288,6 +349,7 @@ def _human_review_gate_node(
         }
     )
 
+    t0 = time.perf_counter()
     decision = str(resume_payload.get("decision", "HUMAN_REJECTED")).strip()
     reviewer_note = str(resume_payload.get("reviewer_note", "")).strip()
     if state.get("audit_id") is not None:
@@ -303,12 +365,21 @@ def _human_review_gate_node(
         if decision.lower() in ("approve", "human_approved")
         else "HUMAN_REJECTED"
     )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    timings = {**state.get("node_timings", {}), "human_review_gate": elapsed_ms}
+    if state.get("audit_id") is not None:
+        update_audit_node_timings(
+            record_id=int(state["audit_id"]),
+            node_timings=timings,
+            db_path=db_path,
+        )
     updated_audit = dict(state["audit_result"])
     updated_audit["audit_status"] = final_status
     return {
         "human_decision": final_status,
         "reviewer_note": reviewer_note,
         "audit_result": updated_audit,
+        "node_timings": timings,
         "trace_steps": [*state["trace_steps"], "human_review_gate"],
     }
 
@@ -404,6 +475,8 @@ def run_triage_graph(
         "batch_id": batch_id,
         "thread_id": tid,
         "trace_steps": [],
+        "telemetry": {},
+        "node_timings": {},
     }
     config: RunnableConfig = {
         "recursion_limit": DEFAULT_RECURSION_LIMIT,

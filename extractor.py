@@ -4,7 +4,7 @@ import os
 import random
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from dotenv import load_dotenv
 from google import genai
@@ -12,11 +12,51 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
+COMPLEXITY_CHAR_THRESHOLD = 1500
 FALLBACK_MODELS = (
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
     "gemini-4-hydrogen",
 )
+MODEL_PRICING_PER_1M: dict[str, dict[str, float]] = {
+    "gemini-3.5-flash-lite": {"input": 0.10, "output": 0.40},
+    "gemini-3.8-flash": {"input": 0.30, "output": 2.50},
+    "gemini-4-hydrogen": {"input": 0.30, "output": 2.50},
+}
+
+
+def select_models_for_input(
+    input_mode: str = "text", raw_text_len: int = 0
+) -> tuple[str, ...]:
+    """Route short plain text to Flash-Lite first; multimodal or >1500 chars to Flash first."""
+    if input_mode == "text" and raw_text_len <= COMPLEXITY_CHAR_THRESHOLD:
+        return ("gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen")
+    return ("gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-4-hydrogen")
+
+
+def extract_usage_telemetry(response: object, model_used: str) -> dict[str, Any]:
+    """Extract token counts (including thoughts) and compute estimated USD cost."""
+    usage = getattr(response, "usage_metadata", None)
+    prompt_tokens = int(getattr(usage, "prompt_token_count", 0) or 0)
+    candidates_tokens = int(getattr(usage, "candidates_token_count", 0) or 0)
+    thoughts_tokens = int(getattr(usage, "thoughts_token_count", 0) or 0)
+    output_tokens = candidates_tokens + thoughts_tokens
+    raw_total = int(getattr(usage, "total_token_count", 0) or 0)
+    total_tokens = raw_total if raw_total > 0 else (prompt_tokens + output_tokens)
+
+    pricing = MODEL_PRICING_PER_1M.get(model_used, {"input": 0.30, "output": 2.50})
+    estimated_cost_usd = round(
+        (prompt_tokens / 1_000_000) * pricing["input"]
+        + (output_tokens / 1_000_000) * pricing["output"],
+        8,
+    )
+    return {
+        "model_used": model_used,
+        "prompt_tokens": prompt_tokens,
+        "output_tokens": output_tokens,
+        "total_tokens": total_tokens,
+        "estimated_cost_usd": estimated_cost_usd,
+    }
 
 SYSTEM_INSTRUCTION = """You are a strict invoice data extraction assistant.
 Extract ONLY the structured fields requested from the raw invoice text.
@@ -75,8 +115,10 @@ def _is_retryable_error(exc: Exception) -> bool:
 
 
 def _generate_extraction(
-    contents: object, model: Optional[str] = None
-) -> InvoiceExtraction:
+    contents: object,
+    model: Optional[str] = None,
+    models_override: Optional[tuple[str, ...]] = None,
+) -> tuple[InvoiceExtraction, dict[str, Any]]:
     """Call Gemini with structured outputs, model fallback, and bounded retries."""
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY")
@@ -89,7 +131,7 @@ def _generate_extraction(
         api_key=api_key,
         http_options=types.HttpOptions(timeout=30_000),
     )
-    models_to_try = (model,) if model else FALLBACK_MODELS
+    models_to_try = (model,) if model else (models_override or FALLBACK_MODELS)
     last_error: Optional[Exception] = None
 
     for attempt in range(MAX_RETRY_PASSES):
@@ -116,12 +158,13 @@ def _generate_extraction(
                 print(f"Gemini API call failed: {exc}", file=sys.stderr)
                 raise RuntimeError(f"Gemini API call failed: {exc}") from exc
 
+            telemetry = extract_usage_telemetry(response, candidate_model)
             if isinstance(response.parsed, InvoiceExtraction):
                 print(f"Extraction succeeded using model: {candidate_model}")
-                return response.parsed
+                return response.parsed, telemetry
             if response.text:
                 print(f"Extraction succeeded using model: {candidate_model}")
-                return InvoiceExtraction.model_validate_json(response.text)
+                return InvoiceExtraction.model_validate_json(response.text), telemetry
             raise RuntimeError(
                 f"Gemini model {candidate_model} returned an empty response during extraction."
             )
@@ -143,19 +186,39 @@ def _generate_extraction(
     ) from last_error
 
 
+def extract_invoice_with_telemetry(
+    raw_text: str, model: Optional[str] = None
+) -> tuple[InvoiceExtraction, dict[str, Any]]:
+    """Extract structured invoice fields and token/cost telemetry from raw text."""
+    models = select_models_for_input("text", len(raw_text))
+    return _generate_extraction(raw_text, model=model, models_override=models)
+
+
+def extract_invoice_from_bytes_with_telemetry(
+    file_bytes: bytes, mime_type: str, model: Optional[str] = None
+) -> tuple[InvoiceExtraction, dict[str, Any]]:
+    """Extract structured invoice fields and token/cost telemetry from PDF/image bytes."""
+    contents = [
+        types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
+        "Extract the structured invoice fields from this document.",
+    ]
+    models = select_models_for_input("file", len(file_bytes))
+    return _generate_extraction(contents, model=model, models_override=models)
+
+
 def extract_invoice(
     raw_text: str, model: Optional[str] = None
 ) -> InvoiceExtraction:
     """Extract structured invoice fields from raw text using Gemini."""
-    return _generate_extraction(raw_text, model=model)
+    extracted, _ = extract_invoice_with_telemetry(raw_text, model=model)
+    return extracted
 
 
 def extract_invoice_from_bytes(
     file_bytes: bytes, mime_type: str, model: Optional[str] = None
 ) -> InvoiceExtraction:
     """Extract structured invoice fields from PDF or image bytes using Gemini."""
-    contents = [
-        types.Part.from_bytes(data=file_bytes, mime_type=mime_type),
-        "Extract the structured invoice fields from this document.",
-    ]
-    return _generate_extraction(contents, model=model)
+    extracted, _ = extract_invoice_from_bytes_with_telemetry(
+        file_bytes, mime_type, model=model
+    )
+    return extracted

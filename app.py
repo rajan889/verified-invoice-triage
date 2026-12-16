@@ -174,6 +174,12 @@ def _run_triage_pipeline(
         "trace_steps": state.get("trace_steps", []),
         "dispute_draft": state.get("dispute_draft"),
         "thread_id": state.get("thread_id"),
+        "model_used": audit.get("model_used"),
+        "prompt_tokens": int(audit.get("prompt_tokens", 0)),
+        "output_tokens": int(audit.get("output_tokens", 0)),
+        "total_tokens": int(audit.get("total_tokens", 0)),
+        "estimated_cost_usd": float(audit.get("estimated_cost_usd", 0.0)),
+        "node_timings": state.get("node_timings", {}),
     }
     return extracted, result, audit_status, latency_ms, record_id
 
@@ -268,6 +274,53 @@ def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
         "Verified against signed SOW (demo)",
         db_path=db_path,
     )
+
+
+def compute_finops_summary(records: list[dict]) -> dict[str, Any]:
+    """Aggregate token, cost, model routing split, and per-node timing metrics."""
+    total_tokens = 0
+    total_cost_usd = 0.0
+    flash_lite_count = 0
+    flash_count = 0
+    node_totals: dict[str, float] = {}
+    node_counts: dict[str, int] = {}
+
+    for row in records:
+        total_tokens += int(row.get("total_tokens") or 0)
+        total_cost_usd += float(row.get("estimated_cost_usd") or 0.0)
+        model_used = (row.get("model_used") or "").lower()
+        if "flash-lite" in model_used:
+            flash_lite_count += 1
+        elif model_used and model_used != "deterministic-guard":
+            flash_count += 1
+
+        raw_timings = row.get("node_timings_json")
+        if raw_timings:
+            try:
+                timings = json.loads(raw_timings)
+            except Exception:
+                timings = {}
+            for node_name, ms in timings.items():
+                node_totals[node_name] = node_totals.get(node_name, 0.0) + float(ms)
+                node_counts[node_name] = node_counts.get(node_name, 0) + 1
+
+    verified_units = count_verified_units(records)
+    avg_cost_per_verified = (
+        round(total_cost_usd / verified_units, 6) if verified_units else 0.0
+    )
+    avg_node_timings = {
+        node: round(node_totals[node] / node_counts[node], 2)
+        for node in node_totals
+    }
+    return {
+        "total_tokens": total_tokens,
+        "total_cost_usd": round(total_cost_usd, 6),
+        "verified_units": verified_units,
+        "avg_cost_per_verified_usd": avg_cost_per_verified,
+        "flash_lite_count": flash_lite_count,
+        "flash_count": flash_count,
+        "avg_node_timings_ms": avg_node_timings,
+    }
 
 
 def build_approved_csv(records: list[dict]) -> bytes:
@@ -378,6 +431,10 @@ def _render_triage_tab() -> None:
                                 "record_id": record_id,
                                 "trace_steps": graph_meta.get("trace_steps", []),
                                 "dispute_draft": graph_meta.get("dispute_draft"),
+                                "model_used": graph_meta.get("model_used"),
+                                "total_tokens": graph_meta.get("total_tokens", 0),
+                                "estimated_cost_usd": graph_meta.get("estimated_cost_usd", 0.0),
+                                "node_timings": graph_meta.get("node_timings", {}),
                             }
                         except Exception as exc:
                             st.error(f"Triage failed: {exc}")
@@ -422,6 +479,7 @@ def _render_triage_tab() -> None:
                                     batch_id=batch_id,
                                 )
                             )
+                            graph_meta = st.session_state.get("last_graph_meta", {})
                             flag_summary = "; ".join(result.reasons)
                             batch_rows.append(
                                 {
@@ -430,6 +488,8 @@ def _render_triage_tab() -> None:
                                     "Invoice #": extracted.invoice_number or "N/A",
                                     "Status": audit_status,
                                     "Audit ID": record_id,
+                                    "Model": graph_meta.get("model_used") or "-",
+                                    "Tokens": graph_meta.get("total_tokens", 0),
                                     "Latency (ms)": latency_ms,
                                     "Flag / Duplicate": flag_summary,
                                 }
@@ -484,6 +544,10 @@ def _render_triage_tab() -> None:
                         "record_id": record_id,
                         "trace_steps": graph_meta.get("trace_steps", []),
                         "dispute_draft": graph_meta.get("dispute_draft"),
+                        "model_used": graph_meta.get("model_used"),
+                        "total_tokens": graph_meta.get("total_tokens", 0),
+                        "estimated_cost_usd": graph_meta.get("estimated_cost_usd", 0.0),
+                        "node_timings": graph_meta.get("node_timings", {}),
                     }
                 except Exception as exc:
                     st.error(f"Triage failed: {exc}")
@@ -511,6 +575,11 @@ def _render_triage_tab() -> None:
     m2.metric("End-to-End Latency", f"{last['latency_ms']:.2f} ms")
     m3.metric("Total", f"{last['extracted'].get('total')} {last['extracted'].get('currency') or ''}".strip())
 
+    f1, f2, f3 = st.columns(3)
+    f1.metric("Routed Model", last.get("model_used") or "N/A")
+    f2.metric("Total Tokens", f"{int(last.get('total_tokens') or 0):,}")
+    f3.metric("Est. Cost (USD)", f"${float(last.get('estimated_cost_usd') or 0.0):.6f}")
+
     st.markdown("**Deterministic Rule Reasons**")
     for reason in last["reasons"]:
         st.write(f"- {reason}")
@@ -526,7 +595,15 @@ def _render_triage_tab() -> None:
 
     trace_steps = last.get("trace_steps") or []
     if trace_steps:
-        st.caption(f"LangGraph Trace: `{' -> '.join(trace_steps)}`")
+        node_timings = last.get("node_timings") or {}
+        if node_timings:
+            parts = [
+                f"{step} ({node_timings[step]:.1f} ms)" if step in node_timings else step
+                for step in trace_steps
+            ]
+            st.caption(f"LangGraph Trace: `{' -> '.join(parts)}`")
+        else:
+            st.caption(f"LangGraph Trace: `{' -> '.join(trace_steps)}`")
 
     if last.get("dispute_draft"):
         st.markdown("**Vendor Dispute Draft**")
@@ -715,6 +792,23 @@ def _render_ledger_tab() -> None:
         f"Pay-per-verified-invoice metering: {verified_units} verified unit(s) "
         "(AUTO_APPROVE + HUMAN_APPROVED) recorded in audit.db."
     )
+
+    finops = compute_finops_summary(records)
+    st.markdown("---")
+    st.markdown("**AI FinOps & Unit Economics**")
+    u1, u2, u3 = st.columns(3)
+    u1.metric("Total Tokens Used", f"{finops['total_tokens']:,}")
+    u2.metric("Avg Est. Cost / Verified", f"${finops['avg_cost_per_verified_usd']:.6f}")
+    u3.metric(
+        "Routing Split (Lite vs Flash)",
+        f"{finops['flash_lite_count']} / {finops['flash_count']}",
+    )
+    if finops["avg_node_timings_ms"]:
+        timing_rows = [
+            {"Node": node, "Avg Time (ms)": ms}
+            for node, ms in finops["avg_node_timings_ms"].items()
+        ]
+        st.dataframe(timing_rows, use_container_width=True, hide_index=True)
 
     if not records:
         st.info("No audit records yet. Run a triage in Tab 1 or click 'Load Demo Records'.")

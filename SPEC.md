@@ -219,3 +219,24 @@ Every invoice receives **exactly one** final decision along with clear, human-re
    - If `ESCALATION_WEBHOOK_URL` is set (via `.env` or `st.secrets`), send an HTTP POST (`Content-Type: application/json`, 10s timeout) using Python standard library `urllib.request` (zero paid services or extra dependencies) and record `SENT` (or `FAILED` with error summary) in `db.py`.
    - If `ESCALATION_WEBHOOK_URL` is unset, record `DRY_RUN` in `db.py` without failing, and render both the copy-ready vendor dispute email text and JSON dispatch payload inside Tab 2.
    - Add `.env.example` placeholder `ESCALATION_WEBHOOK_URL=` (optional).
+
+---
+
+## 14. AI FinOps, Complexity Model Routing & Node Tracing
+
+1. **Complexity-Based Model Routing (`extractor.py`):**
+   - Route short, clean plain-text invoices (`input_mode == "text"` and length `<= 1,500` characters with no multimodal attachment) first to `gemini-3.5-flash-lite`.
+   - Route all multimodal file uploads (`PDF`, `PNG`, `JPG`) and long/complex plain-text invoices (`> 1,500` characters) first to `gemini-3.8-flash`.
+   - Keep the existing retry/fallback chain intact (falling back cleanly to alternate Flash models on rate-limit/model availability errors so \$0 free-tier reliability is preserved).
+
+2. **Token Telemetry, Cost Calculation & Node-Level Tracing (`extractor.py` + `graph_pipeline.py`):**
+   - Extract `usage_metadata` (`prompt_token_count`, `candidates_token_count`, `thoughts_token_count`, `total_token_count`) on every Gemini API call (defaulting missing counts safely to `0`).
+   - Compute `estimated_cost_usd` via a configurable `MODEL_PRICING_PER_1M` lookup table where billed output tokens include reasoning tokens (`output_tokens = candidates_token_count + thoughts_token_count`).
+   - Measure wall-clock elapsed milliseconds for each LangGraph node (`intake_extract`, `contract_research`, `deterministic_audit`, `dispute_drafter`, `human_review_gate`) and store them as a compact JSON map in `node_timings_json`.
+
+3. **Non-Destructive Database Schema Migration (`db.py`):**
+   - Safely add `model_used` (`TEXT`), `prompt_tokens` (`INTEGER`), `output_tokens` (`INTEGER`), `total_tokens` (`INTEGER`), `estimated_cost_usd` (`REAL` / `DOUBLE PRECISION`), and `node_timings_json` (`TEXT`) to `audit_log` on startup (`ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS ...` in PostgreSQL; `PRAGMA table_info(audit_log)` check in SQLite) so existing Supabase records stay intact.
+
+4. **Tab 1 Telemetry & Tab 3 AI FinOps Dashboard (`app.py`):**
+   - In Tab 1 (`Triage Invoice`), display the routed model badge, total tokens, estimated USD cost, and node-by-node millisecond breakdown for single runs (and include routed model + tokens in the batch summary table).
+   - In Tab 3 (`Audit Ledger & Metrics`), add an **AI FinOps & Unit Economics** section displaying Total Tokens Used, Avg Estimated Cost per Verified Invoice, Model Routing Split (`Flash-Lite` vs. `Flash`), and average per-node execution timings.
