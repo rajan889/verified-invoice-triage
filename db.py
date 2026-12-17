@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from typing import Iterator, Literal, Optional
 from dotenv import load_dotenv
 
 DEFAULT_DB_PATH = Path(__file__).with_name("audit.db")
+DEFAULT_ORG_ID = "default_org"
 
 AuditStatus = Literal[
     "AUTO_APPROVE",
@@ -50,6 +52,14 @@ def normalize_text(value: Optional[str]) -> str:
     if not value:
         return ""
     return " ".join(value.strip().lower().split())
+
+
+def normalize_org_id(org_id: Optional[str]) -> str:
+    """Sanitize org_id to lowercase [a-z0-9_-], falling back to 'default_org'."""
+    if not org_id:
+        return DEFAULT_ORG_ID
+    cleaned = re.sub(r"[^a-z0-9_-]", "", org_id.strip().lower())
+    return cleaned or DEFAULT_ORG_ID
 
 
 @contextmanager
@@ -103,7 +113,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                     output_tokens INTEGER,
                     total_tokens INTEGER,
                     estimated_cost_usd DOUBLE PRECISION,
-                    node_timings_json TEXT
+                    node_timings_json TEXT,
+                    org_id TEXT DEFAULT 'default_org'
                 )
                 """
             )
@@ -119,11 +130,15 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 ("total_tokens", "INTEGER"),
                 ("estimated_cost_usd", "DOUBLE PRECISION"),
                 ("node_timings_json", "TEXT"),
+                ("org_id", "TEXT DEFAULT 'default_org'"),
             )
             for col_name, col_type in pg_migrations:
                 conn.execute(
                     f"ALTER TABLE audit_log ADD COLUMN IF NOT EXISTS {col_name} {col_type}"
                 )
+            conn.execute(
+                "UPDATE audit_log SET org_id = 'default_org' WHERE org_id IS NULL"
+            )
         return
 
     with open_connection(db_path) as conn:
@@ -152,7 +167,8 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 output_tokens INTEGER,
                 total_tokens INTEGER,
                 estimated_cost_usd REAL,
-                node_timings_json TEXT
+                node_timings_json TEXT,
+                org_id TEXT DEFAULT 'default_org'
             )
             """
         )
@@ -172,10 +188,14 @@ def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> None:
             ("total_tokens", "INTEGER"),
             ("estimated_cost_usd", "REAL"),
             ("node_timings_json", "TEXT"),
+            ("org_id", "TEXT DEFAULT 'default_org'"),
         )
         for col_name, col_type in sqlite_migrations:
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE audit_log ADD COLUMN {col_name} {col_type}")
+        conn.execute(
+            "UPDATE audit_log SET org_id = 'default_org' WHERE org_id IS NULL"
+        )
 
 
 def find_duplicate(
@@ -183,22 +203,26 @@ def find_duplicate(
     invoice_number: Optional[str],
     total: Optional[float],
     batch_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> Optional[str]:
-    """Check audit_log for a duplicate vendor+invoice_number or batch vendor+total."""
+    """Check audit_log for a duplicate vendor+invoice_number or batch vendor+total within org_id."""
     init_db(db_path)
     norm_vendor = normalize_text(vendor_name)
     norm_inv = normalize_text(invoice_number)
     if not norm_vendor:
         return None
 
+    clean_org = normalize_org_id(org_id)
+    ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT id, vendor_name, invoice_number, total, batch_id
             FROM audit_log
-            WHERE vendor_name IS NOT NULL
-            """
+            WHERE org_id = {ph} AND vendor_name IS NOT NULL
+            """,
+            (clean_org,),
         ).fetchall()
 
     for row in rows:
@@ -242,6 +266,7 @@ def log_audit_record(
     total_tokens: int = 0,
     estimated_cost_usd: float = 0.0,
     node_timings: Optional[dict[str, float]] = None,
+    org_id: str = DEFAULT_ORG_ID,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Insert a processed invoice record into audit_log and return its row ID."""
@@ -250,6 +275,7 @@ def log_audit_record(
     reasons_json = json.dumps(deterministic_reasons)
     cited_json = json.dumps(cited_clauses or [])
     timings_json = json.dumps(node_timings or {})
+    clean_org = normalize_org_id(org_id)
     ph = sql_placeholder(db_path)
     returning = " RETURNING id" if is_postgres_mode(db_path) else ""
 
@@ -261,9 +287,9 @@ def log_audit_record(
                 extracted_json, deterministic_reasons, latency_ms, status, batch_id,
                 cited_clauses, thread_id, dispute_draft,
                 model_used, prompt_tokens, output_tokens, total_tokens,
-                estimated_cost_usd, node_timings_json
+                estimated_cost_usd, node_timings_json, org_id
             )
-            VALUES ({", ".join([ph] * 19)}){returning}
+            VALUES ({", ".join([ph] * 20)}){returning}
             """,
             (
                 timestamp,
@@ -285,6 +311,7 @@ def log_audit_record(
                 total_tokens,
                 estimated_cost_usd,
                 timings_json,
+                clean_org,
             ),
         )
         if is_postgres_mode(db_path):
@@ -337,38 +364,59 @@ def update_dispatch_status(
         )
 
 
-def get_pending_reviews(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
-    """Return all audit_log records currently in PENDING_HUMAN_REVIEW status."""
+def get_pending_reviews(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path | str = DEFAULT_DB_PATH
+) -> list[dict]:
+    """Return all audit_log records in PENDING_HUMAN_REVIEW status for org_id."""
     init_db(db_path)
+    clean_org = normalize_org_id(org_id)
+    ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
         rows = conn.execute(
-            """
+            f"""
             SELECT * FROM audit_log
-            WHERE status = 'PENDING_HUMAN_REVIEW'
+            WHERE org_id = {ph} AND status = 'PENDING_HUMAN_REVIEW'
             ORDER BY id ASC
-            """
+            """,
+            (clean_org,),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
-def get_all_audit_records(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
-    """Return all audit_log records ordered newest-first."""
+def get_all_audit_records(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path | str = DEFAULT_DB_PATH
+) -> list[dict]:
+    """Return all audit_log records for org_id ordered newest-first."""
     init_db(db_path)
+    clean_org = normalize_org_id(org_id)
+    ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
-        rows = conn.execute("SELECT * FROM audit_log ORDER BY id DESC").fetchall()
+        rows = conn.execute(
+            f"SELECT * FROM audit_log WHERE org_id = {ph} ORDER BY id DESC",
+            (clean_org,),
+        ).fetchall()
     return [dict(row) for row in rows]
 
 
 def get_audit_record_by_id(
-    record_id: int, db_path: Path | str = DEFAULT_DB_PATH
+    record_id: int,
+    org_id: Optional[str] = None,
+    db_path: Path | str = DEFAULT_DB_PATH,
 ) -> Optional[dict]:
-    """Return a single audit_log row by ID, or None if not found."""
+    """Return a single audit_log row by ID (scoped by org_id if provided)."""
     init_db(db_path)
     ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
-        row = conn.execute(
-            f"SELECT * FROM audit_log WHERE id = {ph}", (record_id,)
-        ).fetchone()
+        if org_id is not None:
+            clean_org = normalize_org_id(org_id)
+            row = conn.execute(
+                f"SELECT * FROM audit_log WHERE id = {ph} AND org_id = {ph}",
+                (record_id, clean_org),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                f"SELECT * FROM audit_log WHERE id = {ph}", (record_id,)
+            ).fetchone()
     return dict(row) if row is not None else None
 
 
@@ -376,6 +424,7 @@ def record_human_decision(
     record_id: int,
     decision: str,
     note: str = "",
+    org_id: Optional[str] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> None:
     """Update a pending record to HUMAN_APPROVED or HUMAN_REJECTED with timestamp and note."""
@@ -391,11 +440,26 @@ def record_human_decision(
     reviewed_at = datetime.now(timezone.utc).isoformat()
     ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
-        conn.execute(
-            f"""
-            UPDATE audit_log
-            SET status = {ph}, reviewer_note = {ph}, reviewed_at = {ph}
-            WHERE id = {ph}
-            """,
-            (new_status, note.strip(), reviewed_at, record_id),
-        )
+        if org_id is not None:
+            clean_org = normalize_org_id(org_id)
+            cursor = conn.execute(
+                f"""
+                UPDATE audit_log
+                SET status = {ph}, reviewer_note = {ph}, reviewed_at = {ph}
+                WHERE id = {ph} AND org_id = {ph}
+                """,
+                (new_status, note.strip(), reviewed_at, record_id, clean_org),
+            )
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    f"Record #{record_id} not found for organization '{clean_org}'."
+                )
+        else:
+            conn.execute(
+                f"""
+                UPDATE audit_log
+                SET status = {ph}, reviewer_note = {ph}, reviewed_at = {ph}
+                WHERE id = {ph}
+                """,
+                (new_status, note.strip(), reviewed_at, record_id),
+            )

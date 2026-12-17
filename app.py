@@ -15,12 +15,14 @@ from dotenv import load_dotenv
 
 from db import (
     DEFAULT_DB_PATH,
+    DEFAULT_ORG_ID,
     get_all_audit_records,
     get_audit_record_by_id,
     get_pending_reviews,
     get_storage_backend,
     init_db,
     log_audit_record,
+    normalize_org_id,
     record_human_decision,
     update_dispatch_status,
 )
@@ -129,10 +131,12 @@ def _run_triage_pipeline(
     mime_type: Optional[str] = None,
     file_name: Optional[str] = None,
     batch_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
     db_path: Path = DEFAULT_DB_PATH,
 ) -> tuple[InvoiceExtraction, VerificationResult, str, float, int]:
     """Execute LangGraph triage workflow and return extracted data, result, status, latency, and ID."""
     _ensure_runtime_config()
+    clean_org = normalize_org_id(org_id)
     with (
         patch("graph_pipeline.extract_invoice", extract_invoice),
         patch("graph_pipeline.extract_invoice_from_bytes", extract_invoice_from_bytes),
@@ -143,6 +147,7 @@ def _run_triage_pipeline(
             file_name=file_name,
             file_mime=mime_type,
             batch_id=batch_id,
+            org_id=clean_org,
             db_path=db_path,
         )
 
@@ -157,7 +162,7 @@ def _run_triage_pipeline(
     latency_ms = float(audit.get("latency_ms", 0.0))
     record_id = int(state["audit_id"])
 
-    persisted = _fetch_audit_record_by_id(record_id, db_path=db_path)
+    persisted = _fetch_audit_record_by_id(record_id, org_id=clean_org, db_path=db_path)
     if persisted is not None:
         audit_status = persisted["status"]
         persisted_reasons = json.loads(persisted["deterministic_reasons"])
@@ -185,19 +190,26 @@ def _run_triage_pipeline(
 
 
 def _fetch_audit_record_by_id(
-    record_id: int, db_path: Path = DEFAULT_DB_PATH
+    record_id: int,
+    org_id: Optional[str] = None,
+    db_path: Path = DEFAULT_DB_PATH,
 ) -> Optional[dict]:
     """Read a single audit_log row by ID so UI state matches persisted DB status."""
-    return get_audit_record_by_id(record_id, db_path=db_path)
+    return get_audit_record_by_id(record_id, org_id=org_id, db_path=db_path)
 
 
-def _fetch_all_audit_records(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
-    """Read all rows from audit_log ordered newest-first."""
-    return get_all_audit_records(db_path=db_path)
+def _fetch_all_audit_records(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path = DEFAULT_DB_PATH
+) -> list[dict]:
+    """Read all rows from audit_log for org_id ordered newest-first."""
+    return get_all_audit_records(org_id=org_id, db_path=db_path)
 
 
-def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
-    """Insert synthetic demo records into audit.db for cloud/demo resets."""
+def _load_demo_records(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path = DEFAULT_DB_PATH
+) -> None:
+    """Insert synthetic demo records into audit_log for the active org_id."""
+    clean_org = normalize_org_id(org_id)
     demo_items = [
         (
             "Acme Cloud Services",
@@ -246,6 +258,7 @@ def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
             deterministic_reasons=reasons,
             latency_ms=latency,
             status=status,  # type: ignore[arg-type]
+            org_id=clean_org,
             db_path=db_path,
         )
 
@@ -266,12 +279,14 @@ def _load_demo_records(db_path: Path = DEFAULT_DB_PATH) -> None:
         deterministic_reasons=["Invoice total (1450.00) exceeds 1000.00 auto-approval limit."],
         latency_ms=2416.01,
         status="PENDING_HUMAN_REVIEW",
+        org_id=clean_org,
         db_path=db_path,
     )
     record_human_decision(
         approved_id,
         "approve",
         "Verified against signed SOW (demo)",
+        org_id=clean_org,
         db_path=db_path,
     )
 
@@ -354,7 +369,7 @@ def build_approved_csv(records: list[dict]) -> bytes:
     return buffer.getvalue().encode("utf-8")
 
 
-def _render_triage_tab() -> None:
+def _render_triage_tab(org_id: str) -> None:
     st.subheader("Triage Raw Vendor Invoice")
 
     if "invoice_input" not in st.session_state:
@@ -417,6 +432,7 @@ def _render_triage_tab() -> None:
                                     file_bytes=file_bytes,
                                     mime_type=mime_type,
                                     file_name=uploaded_file.name,
+                                    org_id=org_id,
                                 )
                             )
                             graph_meta = st.session_state.get("last_graph_meta", {})
@@ -477,6 +493,7 @@ def _render_triage_tab() -> None:
                                     mime_type=mime_type,
                                     file_name=uf.name,
                                     batch_id=batch_id,
+                                    org_id=org_id,
                                 )
                             )
                             graph_meta = st.session_state.get("last_graph_meta", {})
@@ -530,7 +547,7 @@ def _render_triage_tab() -> None:
             ):
                 try:
                     extracted, result, audit_status, latency_ms, record_id = (
-                        _run_triage_pipeline(raw_text=raw_text)
+                        _run_triage_pipeline(raw_text=raw_text, org_id=org_id)
                     )
                     graph_meta = st.session_state.get("last_graph_meta", {})
                     st.session_state.pop("last_batch", None)
@@ -624,7 +641,7 @@ def _render_triage_tab() -> None:
         st.json(last["extracted"])
 
 
-def _render_review_tab() -> None:
+def _render_review_tab(org_id: str) -> None:
     st.subheader("Human-in-the-Loop (HITL) Review Queue")
 
     last_dispatch = st.session_state.get("last_dispatch")
@@ -648,7 +665,7 @@ def _render_review_tab() -> None:
         with st.expander("View Outbound Dispatch JSON Payload", expanded=True):
             st.json(last_dispatch["payload"])
 
-    pending = get_pending_reviews(db_path=DEFAULT_DB_PATH)
+    pending = get_pending_reviews(org_id=org_id, db_path=DEFAULT_DB_PATH)
 
     if not pending:
         st.info("No invoices currently in PENDING_HUMAN_REVIEW status.")
@@ -714,12 +731,19 @@ def _render_review_tab() -> None:
                     thread_id=thread_id,
                     decision=decision_label,
                     reviewer_note=note,
+                    org_id=org_id,
                     db_path=DEFAULT_DB_PATH,
                 )
                 return
             except Exception:
                 pass
-        record_human_decision(selected_id, decision_label, note, db_path=DEFAULT_DB_PATH)
+        record_human_decision(
+            selected_id,
+            decision_label,
+            note,
+            org_id=org_id,
+            db_path=DEFAULT_DB_PATH,
+        )
 
     b1, b2 = st.columns(2)
     if b1.button("Approve", type="primary", use_container_width=True):
@@ -751,18 +775,18 @@ def _render_review_tab() -> None:
         st.rerun()
 
 
-def _render_ledger_tab() -> None:
+def _render_ledger_tab(org_id: str) -> None:
     st.subheader("Audit Ledger & Metrics")
 
-    records = _fetch_all_audit_records(db_path=DEFAULT_DB_PATH)
+    records = _fetch_all_audit_records(org_id=org_id, db_path=DEFAULT_DB_PATH)
     approved_records = [
         r for r in records if r["status"] in ("AUTO_APPROVE", "HUMAN_APPROVED")
     ]
 
     a1, a2 = st.columns([1, 1])
     if a1.button("Load Demo Records"):
-        _load_demo_records(db_path=DEFAULT_DB_PATH)
-        st.success("Inserted 4 synthetic demo records into audit.db.")
+        _load_demo_records(org_id=org_id, db_path=DEFAULT_DB_PATH)
+        st.success(f"Inserted 4 synthetic demo records into workspace '{org_id}'.")
         st.rerun()
 
     a2.download_button(
@@ -843,15 +867,15 @@ def _render_ledger_tab() -> None:
     st.dataframe(filtered, use_container_width=True, hide_index=True)
 
 
-def _render_contracts_tab() -> None:
+def _render_contracts_tab(org_id: str) -> None:
     st.subheader("Vendor Contracts (RAG Knowledge Store)")
 
     if st.button("Load Sample Contracts"):
-        inserted = seed_sample_contracts(db_path=DEFAULT_DB_PATH)
+        inserted = seed_sample_contracts(org_id=org_id, db_path=DEFAULT_DB_PATH)
         if inserted > 0:
-            st.success(f"Seeded {inserted} synthetic contract clause(s).")
+            st.success(f"Seeded {inserted} synthetic contract clause(s) into '{org_id}'.")
         else:
-            st.info("Sample vendor contracts are already loaded.")
+            st.info(f"Sample vendor contracts are already loaded for '{org_id}'.")
         st.rerun()
 
     with st.form("add_contract_form", clear_on_submit=True):
@@ -879,18 +903,72 @@ def _render_contracts_tab() -> None:
                     vendor_name=vendor_name,
                     contract_id=contract_id,
                     contract_text=contract_text,
+                    org_id=org_id,
                     db_path=DEFAULT_DB_PATH,
                 )
-                st.success(f"Saved {count} clause(s) for {vendor_name.strip().upper()}.")
+                st.success(
+                    f"Saved {count} clause(s) for {vendor_name.strip().upper()} in '{org_id}'."
+                )
                 st.rerun()
 
-    chunks = list_contract_chunks(db_path=DEFAULT_DB_PATH)
+    chunks = list_contract_chunks(org_id=org_id, db_path=DEFAULT_DB_PATH)
     if not chunks:
-        st.info("No vendor contracts stored yet. Click 'Load Sample Contracts' or add one above.")
+        st.info("No vendor contracts stored yet for this workspace. Click 'Load Sample Contracts' or add one above.")
         return
 
     st.markdown("**Stored Contract Clauses**")
     st.dataframe(chunks, use_container_width=True, hide_index=True)
+
+
+def _has_oidc_auth_config() -> bool:
+    """Return True when native Streamlit [auth] is configured in st.secrets."""
+    try:
+        return bool(st.secrets.get("auth"))
+    except Exception:
+        return False
+
+
+def _resolve_active_org_id() -> str:
+    """Resolve active org_id via native OIDC [auth] or friction-free workspace switcher."""
+    st.sidebar.header("Workspace / Organization")
+    if _has_oidc_auth_config():
+        user_obj = getattr(st, "user", None)
+        if user_obj is not None and getattr(user_obj, "is_logged_in", False):
+            raw_identity = (
+                getattr(user_obj, "email", None)
+                or getattr(user_obj, "name", None)
+                or DEFAULT_ORG_ID
+            )
+            if "@" in str(raw_identity):
+                raw_identity = str(raw_identity).split("@", 1)[1]
+            org_id = normalize_org_id(str(raw_identity))
+            st.sidebar.success(f"Active Org: `{org_id}`")
+            if st.sidebar.button("Log out"):
+                st.logout()
+            return org_id
+
+        st.sidebar.info("Sign in with OIDC to access your organization workspace.")
+        if st.sidebar.button("Log in", type="primary"):
+            st.login()
+        st.stop()
+
+    mode = st.sidebar.radio(
+        "Workspace Mode",
+        ["Public Demo Workspace (default_org)", "Private Workspace"],
+        index=0,
+    )
+    if mode == "Public Demo Workspace (default_org)":
+        org_id = DEFAULT_ORG_ID
+    else:
+        custom_ws = st.sidebar.text_input(
+            "Private Workspace ID",
+            value="acme-team",
+            help="Lowercase letters, numbers, hyphens, and underscores only.",
+        )
+        org_id = normalize_org_id(custom_ws)
+
+    st.sidebar.success(f"Active Workspace: `{org_id}`")
+    return org_id
 
 
 def main() -> None:
@@ -900,14 +978,17 @@ def main() -> None:
         page_icon="🧾",
         layout="wide",
     )
+    init_db(DEFAULT_DB_PATH)
+    init_contract_store(DEFAULT_DB_PATH)
+    active_org_id = _resolve_active_org_id()
+
     st.title("Verified Invoice Triage Agent")
     st.caption(
         "Gemini Structured Extraction + Deterministic Python Verification + "
-        f"Contract RAG | Storage: {get_storage_backend(DEFAULT_DB_PATH)}"
+        f"Contract RAG | Storage: {get_storage_backend(DEFAULT_DB_PATH)} | "
+        f"Workspace: {active_org_id}"
     )
 
-    init_db(DEFAULT_DB_PATH)
-    init_contract_store(DEFAULT_DB_PATH)
     tab1, tab2, tab3, tab4 = st.tabs(
         [
             "Triage Invoice",
@@ -917,13 +998,13 @@ def main() -> None:
         ]
     )
     with tab1:
-        _render_triage_tab()
+        _render_triage_tab(active_org_id)
     with tab2:
-        _render_review_tab()
+        _render_review_tab(active_org_id)
     with tab3:
-        _render_ledger_tab()
+        _render_ledger_tab(active_org_id)
     with tab4:
-        _render_contracts_tab()
+        _render_contracts_tab(active_org_id)
 
 
 if __name__ == "__main__":

@@ -16,11 +16,16 @@ from langgraph.types import Command, interrupt
 
 from db import (
     DEFAULT_DB_PATH,
+    DEFAULT_ORG_ID,
     _get_database_url,
     find_duplicate,
+    get_audit_record_by_id,
     is_postgres_mode,
     log_audit_record,
+    normalize_org_id,
+    open_connection,
     record_human_decision,
+    sql_placeholder,
     update_audit_dispute_draft,
     update_audit_node_timings,
 )
@@ -72,6 +77,7 @@ class InvoiceGraphState(TypedDict):
     human_decision: Optional[str]
     reviewer_note: Optional[str]
     batch_id: Optional[str]
+    org_id: str
     thread_id: str
     trace_steps: list[str]
     telemetry: dict[str, Any]
@@ -144,7 +150,8 @@ def _route_after_intake(state: InvoiceGraphState, config: RunnableConfig) -> str
         return "deterministic_audit"
     vendor_name = state["extracted_invoice"].get("vendor_name")
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
-    if vendor_name and has_vendor_contract(vendor_name, db_path=db_path):
+    org_id = state.get("org_id", DEFAULT_ORG_ID)
+    if vendor_name and has_vendor_contract(vendor_name, org_id=org_id, db_path=db_path):
         return "contract_research"
     return "deterministic_audit"
 
@@ -154,12 +161,14 @@ def _contract_research_node(
 ) -> dict[str, Any]:
     t0 = time.perf_counter()
     db_path = _cfg_value(config, "db_path", DEFAULT_DB_PATH)
+    org_id = state.get("org_id", DEFAULT_ORG_ID)
     extracted = InvoiceExtraction(**state["extracted_invoice"])
     clauses_by_item = [
         retrieve_contract_clauses(
             extracted.vendor_name or "",
             item.description or "",
             top_k=3,
+            org_id=org_id,
             db_path=db_path,
         )
         for item in extracted.line_items
@@ -199,6 +208,7 @@ def _deterministic_audit_node(
             invoice_number=extracted.invoice_number,
             total=extracted.total,
             batch_id=batch_id,
+            org_id=state.get("org_id", DEFAULT_ORG_ID),
             db_path=db_path,
         )
         if dup_reason:
@@ -257,6 +267,7 @@ def _deterministic_audit_node(
         total_tokens=int(telemetry.get("total_tokens", 0)),
         estimated_cost_usd=float(telemetry.get("estimated_cost_usd", 0.0)),
         node_timings=timings,
+        org_id=state.get("org_id", DEFAULT_ORG_ID),
         db_path=db_path,
     )
     return {
@@ -352,11 +363,13 @@ def _human_review_gate_node(
     t0 = time.perf_counter()
     decision = str(resume_payload.get("decision", "HUMAN_REJECTED")).strip()
     reviewer_note = str(resume_payload.get("reviewer_note", "")).strip()
+    org_id = _cfg_value(config, "org_id") or state.get("org_id", DEFAULT_ORG_ID)
     if state.get("audit_id") is not None:
         record_human_decision(
             record_id=int(state["audit_id"]),
             decision=decision,
             note=reviewer_note,
+            org_id=org_id,
             db_path=db_path,
         )
 
@@ -453,11 +466,13 @@ def run_triage_graph(
     vendor_hint: Optional[str] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     batch_id: Optional[str] = None,
+    org_id: str = DEFAULT_ORG_ID,
     thread_id: Optional[str] = None,
     checkpointer: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Run the LangGraph invoice triage pipeline up to completion or HITL interrupt."""
     tid = thread_id or f"triage-{uuid.uuid4().hex[:12]}"
+    clean_org = normalize_org_id(org_id)
     started_at = time.perf_counter()
     initial_state: InvoiceGraphState = {
         "input_mode": "file" if file_bytes is not None else "text",
@@ -473,6 +488,7 @@ def run_triage_graph(
         "human_decision": None,
         "reviewer_note": None,
         "batch_id": batch_id,
+        "org_id": clean_org,
         "thread_id": tid,
         "trace_steps": [],
         "telemetry": {},
@@ -484,6 +500,7 @@ def run_triage_graph(
             "thread_id": tid,
             "db_path": db_path,
             "batch_id": batch_id,
+            "org_id": clean_org,
             "started_at": started_at,
             "file_bytes": file_bytes,
         },
@@ -499,15 +516,30 @@ def resume_human_review(
     thread_id: str,
     decision: str,
     reviewer_note: str = "",
+    org_id: Optional[str] = None,
     db_path: Path | str = DEFAULT_DB_PATH,
     checkpointer: Optional[Any] = None,
 ) -> dict[str, Any]:
     """Resume a paused human_review_gate thread with Approve/Reject decision."""
+    clean_org = normalize_org_id(org_id) if org_id is not None else None
+    if clean_org is not None:
+        ph = sql_placeholder(db_path)
+        with open_connection(db_path) as conn:
+            row = conn.execute(
+                f"SELECT id, org_id FROM audit_log WHERE thread_id = {ph} LIMIT 1",
+                (thread_id,),
+            ).fetchone()
+        if row is not None and row["org_id"] != clean_org:
+            raise ValueError(
+                f"Thread '{thread_id}' does not belong to organization '{clean_org}'."
+            )
+
     config: RunnableConfig = {
         "recursion_limit": DEFAULT_RECURSION_LIMIT,
         "configurable": {
             "thread_id": thread_id,
             "db_path": db_path,
+            "org_id": clean_org,
         },
     }
     payload = {"decision": decision, "reviewer_note": reviewer_note}

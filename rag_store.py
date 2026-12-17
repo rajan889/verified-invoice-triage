@@ -14,7 +14,14 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 
-from db import DEFAULT_DB_PATH, is_postgres_mode, open_connection, sql_placeholder
+from db import (
+    DEFAULT_DB_PATH,
+    DEFAULT_ORG_ID,
+    is_postgres_mode,
+    normalize_org_id,
+    open_connection,
+    sql_placeholder,
+)
 EMBEDDING_MODEL = "gemini-embedding-001"
 STOPWORDS = frozenset({"the", "and", "for", "with", "per", "unit", "rate", "max", "usd"})
 
@@ -53,11 +60,8 @@ def normalize_vendor_name(vendor_name: Optional[str]) -> str:
 
 def init_contract_store(db_path: Path | str = DEFAULT_DB_PATH) -> None:
     """Create the contract_chunks table if it does not already exist."""
-    id_col = (
-        "SERIAL PRIMARY KEY"
-        if is_postgres_mode(db_path)
-        else "INTEGER PRIMARY KEY AUTOINCREMENT"
-    )
+    pg_mode = is_postgres_mode(db_path)
+    id_col = "SERIAL PRIMARY KEY" if pg_mode else "INTEGER PRIMARY KEY AUTOINCREMENT"
     with open_connection(db_path) as conn:
         conn.execute(
             f"""
@@ -68,9 +72,26 @@ def init_contract_store(db_path: Path | str = DEFAULT_DB_PATH) -> None:
                 clause_id TEXT NOT NULL,
                 chunk_text TEXT NOT NULL,
                 embedding_json TEXT NOT NULL,
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                org_id TEXT DEFAULT 'default_org'
             )
             """
+        )
+        if pg_mode:
+            conn.execute(
+                "ALTER TABLE contract_chunks ADD COLUMN IF NOT EXISTS org_id TEXT DEFAULT 'default_org'"
+            )
+        else:
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(contract_chunks)").fetchall()
+            }
+            if "org_id" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE contract_chunks ADD COLUMN org_id TEXT DEFAULT 'default_org'"
+                )
+        conn.execute(
+            "UPDATE contract_chunks SET org_id = 'default_org' WHERE org_id IS NULL"
         )
 
 
@@ -144,6 +165,7 @@ def ingest_contract(
     vendor_name: str,
     contract_id: str,
     contract_text: str,
+    org_id: str = DEFAULT_ORG_ID,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> int:
     """Chunk a vendor contract into clauses, embed each, and store in contract_chunks."""
@@ -156,6 +178,7 @@ def ingest_contract(
     if not lines:
         return 0
 
+    clean_org = normalize_org_id(org_id)
     created_at = datetime.now(timezone.utc).isoformat()
     ph = sql_placeholder(db_path)
     inserted = 0
@@ -173,9 +196,9 @@ def ingest_contract(
             conn.execute(
                 f"""
                 INSERT INTO contract_chunks (
-                    vendor_name, contract_id, clause_id, chunk_text, embedding_json, created_at
+                    vendor_name, contract_id, clause_id, chunk_text, embedding_json, created_at, org_id
                 )
-                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
                 """,
                 (
                     norm_vendor,
@@ -184,6 +207,7 @@ def ingest_contract(
                     chunk_text,
                     json.dumps(embedding),
                     created_at,
+                    clean_org,
                 ),
             )
             inserted += 1
@@ -191,18 +215,21 @@ def ingest_contract(
 
 
 def has_vendor_contract(
-    vendor_name: Optional[str], db_path: Path | str = DEFAULT_DB_PATH
+    vendor_name: Optional[str],
+    org_id: str = DEFAULT_ORG_ID,
+    db_path: Path | str = DEFAULT_DB_PATH,
 ) -> bool:
-    """Return True if at least one contract clause exists for this normalized vendor."""
+    """Return True if at least one contract clause exists for this org_id + vendor."""
     norm_vendor = normalize_vendor_name(vendor_name)
     if not norm_vendor:
         return False
     init_contract_store(db_path)
+    clean_org = normalize_org_id(org_id)
     ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
         row = conn.execute(
-            f"SELECT 1 FROM contract_chunks WHERE vendor_name = {ph} LIMIT 1",
-            (norm_vendor,),
+            f"SELECT 1 FROM contract_chunks WHERE org_id = {ph} AND vendor_name = {ph} LIMIT 1",
+            (clean_org, norm_vendor),
         ).fetchone()
     return row is not None
 
@@ -211,23 +238,25 @@ def retrieve_contract_clauses(
     vendor_name: str,
     query_text: str,
     top_k: int = 3,
+    org_id: str = DEFAULT_ORG_ID,
     db_path: Path | str = DEFAULT_DB_PATH,
 ) -> list[dict]:
-    """Filter strictly by normalized vendor_name first, then rank via hybrid scoring."""
+    """Filter strictly by org_id + normalized vendor_name first, then hybrid rank."""
     init_contract_store(db_path)
     norm_vendor = normalize_vendor_name(vendor_name)
     if not norm_vendor:
         return []
 
+    clean_org = normalize_org_id(org_id)
     ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
         rows = conn.execute(
             f"""
             SELECT contract_id, clause_id, chunk_text, embedding_json
             FROM contract_chunks
-            WHERE vendor_name = {ph}
+            WHERE org_id = {ph} AND vendor_name = {ph}
             """,
-            (norm_vendor,),
+            (clean_org, norm_vendor),
         ).fetchall()
 
     if not rows:
@@ -254,31 +283,41 @@ def retrieve_contract_clauses(
     return scored[:top_k]
 
 
-def list_contract_chunks(db_path: Path | str = DEFAULT_DB_PATH) -> list[dict]:
-    """Return all stored contract clauses without raw embedding vectors."""
+def list_contract_chunks(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path | str = DEFAULT_DB_PATH
+) -> list[dict]:
+    """Return all stored contract clauses for org_id without raw embedding vectors."""
     init_contract_store(db_path)
+    clean_org = normalize_org_id(org_id)
+    ph = sql_placeholder(db_path)
     with open_connection(db_path) as conn:
         rows = conn.execute(
-            """
-            SELECT id, vendor_name, contract_id, clause_id, chunk_text, created_at
+            f"""
+            SELECT id, org_id, vendor_name, contract_id, clause_id, chunk_text, created_at
             FROM contract_chunks
+            WHERE org_id = {ph}
             ORDER BY vendor_name ASC, contract_id ASC, clause_id ASC
-            """
+            """,
+            (clean_org,),
         ).fetchall()
     return [dict(row) for row in rows]
 
 
-def seed_sample_contracts(db_path: Path | str = DEFAULT_DB_PATH) -> int:
-    """Seed 2 synthetic vendor rate cards if not already present."""
+def seed_sample_contracts(
+    org_id: str = DEFAULT_ORG_ID, db_path: Path | str = DEFAULT_DB_PATH
+) -> int:
+    """Seed 2 synthetic vendor rate cards for org_id if not already present."""
     init_contract_store(db_path)
+    clean_org = normalize_org_id(org_id)
     total_inserted = 0
     for vendor_name, contract_id, contract_text in SAMPLE_CONTRACTS:
-        if has_vendor_contract(vendor_name, db_path=db_path):
+        if has_vendor_contract(vendor_name, org_id=clean_org, db_path=db_path):
             continue
         total_inserted += ingest_contract(
             vendor_name=vendor_name,
             contract_id=contract_id,
             contract_text=contract_text,
+            org_id=clean_org,
             db_path=db_path,
         )
     return total_inserted

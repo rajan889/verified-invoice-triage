@@ -240,3 +240,21 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 4. **Tab 1 Telemetry & Tab 3 AI FinOps Dashboard (`app.py`):**
    - In Tab 1 (`Triage Invoice`), display the routed model badge, total tokens, estimated USD cost, and node-by-node millisecond breakdown for single runs (and include routed model + tokens in the batch summary table).
    - In Tab 3 (`Audit Ledger & Metrics`), add an **AI FinOps & Unit Economics** section displaying Total Tokens Used, Avg Estimated Cost per Verified Invoice, Model Routing Split (`Flash-Lite` vs. `Flash`), and average per-node execution timings.
+
+---
+
+## 15. Multi-Tenant Organization Isolation & Dual-Mode Workspace Auth
+
+1. **Non-Destructive Multi-Tenant Schema Migration (`db.py` + `rag_store.py`):**
+   - Add `org_id` (`TEXT DEFAULT 'default_org'`) to both `audit_log` and `contract_chunks` on startup (`ALTER TABLE ... ADD COLUMN IF NOT EXISTS org_id TEXT DEFAULT 'default_org'` plus `UPDATE ... SET org_id = 'default_org' WHERE org_id IS NULL` in PostgreSQL; `PRAGMA table_info(...)` check plus backfill in SQLite) so existing Supabase records stay intact under `'default_org'`.
+   - Scope every `audit_log` query in `db.py` by `org_id`: inserting records, deterministic duplicate detection (`vendor_name` + `invoice_number` within the same `org_id`), Tab 2 `PENDING_HUMAN_REVIEW` queue listing, checkpoint resume ownership verification, Tab 3 KPI metrics, AI FinOps aggregates, and approved CSV exports.
+   - Scope every `contract_chunks` operation in `rag_store.py` by `org_id`: seeding sample contracts, indexing new chunks, and retrieving vendor clauses (`org_id` + `vendor_name`) so Org A never reads or matches Org B's vendor contracts.
+
+2. **Graph State & MCP Tenant Scoping (`graph_pipeline.py` + `mcp_server.py`):**
+   - Add `org_id: str` (defaulting to `'default_org'`) to `InvoiceGraphState` and `run_triage_graph(...)`, propagating `org_id` into contract research, duplicate checks, and audit logging.
+   - Update all FastMCP tools in `mcp_server.py` to accept `org_id: str = "default_org"` and enforce strict `org_id` filtering on every read and review action.
+
+3. **Dual-Mode Workspace Auth (`app.py`):**
+   - If native Streamlit OIDC `[auth]` is configured in `st.secrets`, support `st.login()` / `st.logout()` and derive a normalized `org_id` from `st.user` (e.g., email domain or user identifier).
+   - If `[auth]` is unset, provide a friction-free sidebar workspace switcher defaulting to **Public Demo Workspace (`default_org`)** alongside a **Private Workspace ID** input (sanitized to lowercase `[a-z0-9_-]`) so visitors on the public URL can test immediately without hitting a login wall while still testing isolated workspaces.
+   - Display the active Workspace / Organization badge in the sidebar, pass `org_id` across all four UI tabs, and ensure `"Load Demo Records"` and `"Load Sample Contracts"` seed only the currently active `org_id`.
