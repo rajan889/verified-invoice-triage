@@ -16,10 +16,18 @@ from dotenv import load_dotenv
 from db import (
     DEFAULT_DB_PATH,
     DEFAULT_ORG_ID,
+    build_billing_statement_csv,
+    charge_verified_invoice_credit,
+    ensure_org_credits,
+    find_duplicate,
     get_all_audit_records,
     get_audit_record_by_id,
+    get_credit_balance,
+    get_credit_ledger,
     get_pending_reviews,
+    get_price_per_verified_invoice_usd,
     get_storage_backend,
+    init_credit_tables,
     init_db,
     log_audit_record,
     normalize_org_id,
@@ -151,8 +159,13 @@ def _run_triage_pipeline(
             db_path=db_path,
         )
 
-    extracted = InvoiceExtraction(**state["extracted_invoice"])
     audit = state["audit_result"]
+    if state.get("credit_exhausted") or state.get("audit_id") is None:
+        raise RuntimeError(
+            "Credit balance is 0 for this workspace. Please top up credits to continue."
+        )
+
+    extracted = InvoiceExtraction(**state["extracted_invoice"])
     result = VerificationResult(
         decision=audit["decision"],
         reasons=audit["reasons"],
@@ -372,6 +385,13 @@ def build_approved_csv(records: list[dict]) -> bytes:
 def _render_triage_tab(org_id: str) -> None:
     st.subheader("Triage Raw Vendor Invoice")
 
+    credit_balance = get_credit_balance(org_id=org_id, db_path=DEFAULT_DB_PATH)
+    if credit_balance <= 0:
+        st.warning(
+            "Out of verified invoice credits (0 remaining for this workspace). "
+            "Gemini extraction is paused until credits are replenished."
+        )
+
     if "invoice_input" not in st.session_state:
         st.session_state["invoice_input"] = SAMPLES["Clean Invoice"]
     st.session_state.setdefault("session_runs", 0)
@@ -397,8 +417,13 @@ def _render_triage_tab(org_id: str) -> None:
         height=220,
     )
 
-    if st.button("Run Triage", type="primary"):
-        if uploaded_files:
+    if st.button("Run Triage", type="primary", disabled=(credit_balance <= 0)):
+        if get_credit_balance(org_id=org_id, db_path=DEFAULT_DB_PATH) <= 0:
+            st.warning(
+                "Out of verified invoice credits (0 remaining). "
+                "Please top up credits before running triage."
+            )
+        elif uploaded_files:
             if not validate_batch_size(len(uploaded_files)):
                 st.warning(
                     f"Too many files selected ({len(uploaded_files)}). "
@@ -744,6 +769,13 @@ def _render_review_tab(org_id: str) -> None:
             org_id=org_id,
             db_path=DEFAULT_DB_PATH,
         )
+        if decision_label == "HUMAN_APPROVED":
+            charge_verified_invoice_credit(
+                org_id=org_id,
+                audit_id=selected_id,
+                reason="VERIFIED_INVOICE",
+                db_path=DEFAULT_DB_PATH,
+            )
 
     b1, b2 = st.columns(2)
     if b1.button("Approve", type="primary", use_container_width=True):
@@ -833,6 +865,33 @@ def _render_ledger_tab(org_id: str) -> None:
             for node, ms in finops["avg_node_timings_ms"].items()
         ]
         st.dataframe(timing_rows, use_container_width=True, hide_index=True)
+
+    st.markdown("---")
+    st.markdown("**Credit Ledger & Gross Margin**")
+    ledger = get_credit_ledger(org_id=org_id, db_path=DEFAULT_DB_PATH)
+    unit_price = get_price_per_verified_invoice_usd()
+    verified_debits = sum(1 for entry in ledger if int(entry["delta"]) < 0)
+    billed_revenue = round(verified_debits * unit_price, 4)
+    gross_margin = round(billed_revenue - finops["total_cost_usd"], 6)
+
+    g1, g2, g3 = st.columns(3)
+    g1.metric(
+        f"Billed Revenue (@ ${unit_price:.2f}/verified)",
+        f"${billed_revenue:.4f}",
+    )
+    g2.metric("Logged Gemini Token Cost", f"${finops['total_cost_usd']:.6f}")
+    g3.metric("Gross Margin", f"${gross_margin:.6f}")
+
+    st.download_button(
+        "Download Billing Statement CSV",
+        data=build_billing_statement_csv(org_id=org_id, db_path=DEFAULT_DB_PATH),
+        file_name=f"billing_statement_{org_id}.csv",
+        mime="text/csv",
+    )
+    if ledger:
+        st.dataframe(ledger, use_container_width=True, hide_index=True)
+    else:
+        st.info("No credit ledger entries yet for this workspace.")
 
     if not records:
         st.info("No audit records yet. Run a triage in Tab 1 or click 'Load Demo Records'.")
@@ -979,8 +1038,11 @@ def main() -> None:
         layout="wide",
     )
     init_db(DEFAULT_DB_PATH)
+    init_credit_tables(DEFAULT_DB_PATH)
     init_contract_store(DEFAULT_DB_PATH)
     active_org_id = _resolve_active_org_id()
+    active_credits = ensure_org_credits(active_org_id, db_path=DEFAULT_DB_PATH)
+    st.sidebar.metric("Credits Remaining", active_credits)
 
     st.title("Verified Invoice Triage Agent")
     st.caption(

@@ -7,8 +7,10 @@ from mcp.server.mcpserver import MCPServer
 from db import (
     DEFAULT_DB_PATH,
     DEFAULT_ORG_ID,
+    charge_verified_invoice_credit,
     get_all_audit_records,
     get_audit_record_by_id,
+    get_credit_balance,
     get_pending_reviews,
     normalize_org_id,
     record_human_decision,
@@ -74,6 +76,14 @@ def search_vendor_contracts(
 
 
 @mcp.tool()
+def get_org_credit_balance(org_id: str = DEFAULT_ORG_ID) -> dict:
+    """Read-only: return remaining verified invoice credits for org_id."""
+    clean_org = normalize_org_id(org_id)
+    balance = get_credit_balance(org_id=clean_org, db_path=DEFAULT_DB_PATH)
+    return {"org_id": clean_org, "balance": balance}
+
+
+@mcp.tool()
 def review_invoice_decision(
     invoice_id: int,
     decision: str,
@@ -109,12 +119,22 @@ def review_invoice_decision(
         org_id=clean_org,
         db_path=DEFAULT_DB_PATH,
     )
+    balance = get_credit_balance(org_id=clean_org, db_path=DEFAULT_DB_PATH)
+    if decision == "HUMAN_APPROVED":
+        charge_res = charge_verified_invoice_credit(
+            org_id=clean_org,
+            audit_id=invoice_id,
+            reason="VERIFIED_INVOICE",
+            db_path=DEFAULT_DB_PATH,
+        )
+        balance = charge_res["balance"]
     return {
         "updated": True,
         "org_id": clean_org,
         "invoice_id": invoice_id,
         "status": decision,
         "reviewer_note": reviewer_note.strip(),
+        "credit_balance": balance,
     }
 
 

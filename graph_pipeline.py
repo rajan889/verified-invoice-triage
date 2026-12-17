@@ -18,8 +18,10 @@ from db import (
     DEFAULT_DB_PATH,
     DEFAULT_ORG_ID,
     _get_database_url,
+    charge_verified_invoice_credit,
     find_duplicate,
     get_audit_record_by_id,
+    get_credit_balance,
     is_postgres_mode,
     log_audit_record,
     normalize_org_id,
@@ -270,6 +272,13 @@ def _deterministic_audit_node(
         org_id=state.get("org_id", DEFAULT_ORG_ID),
         db_path=db_path,
     )
+    if audit_status == "AUTO_APPROVE":
+        charge_verified_invoice_credit(
+            org_id=state.get("org_id", DEFAULT_ORG_ID),
+            audit_id=audit_id,
+            reason="VERIFIED_INVOICE",
+            db_path=db_path,
+        )
     return {
         "audit_id": audit_id,
         "node_timings": timings,
@@ -378,6 +387,13 @@ def _human_review_gate_node(
         if decision.lower() in ("approve", "human_approved")
         else "HUMAN_REJECTED"
     )
+    if final_status == "HUMAN_APPROVED" and state.get("audit_id") is not None:
+        charge_verified_invoice_credit(
+            org_id=org_id,
+            audit_id=int(state["audit_id"]),
+            reason="VERIFIED_INVOICE",
+            db_path=db_path,
+        )
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     timings = {**state.get("node_timings", {}), "human_review_gate": elapsed_ms}
     if state.get("audit_id") is not None:
@@ -473,6 +489,37 @@ def run_triage_graph(
     """Run the LangGraph invoice triage pipeline up to completion or HITL interrupt."""
     tid = thread_id or f"triage-{uuid.uuid4().hex[:12]}"
     clean_org = normalize_org_id(org_id)
+    if get_credit_balance(org_id=clean_org, db_path=db_path) <= 0:
+        return {
+            "input_mode": "file" if file_bytes is not None else "text",
+            "raw_text": "",
+            "file_name": file_name,
+            "file_mime": file_mime,
+            "vendor_hint": vendor_hint,
+            "extracted_invoice": {},
+            "contract_clauses": [],
+            "audit_result": {
+                "decision": "REJECT",
+                "audit_status": "OUT_OF_CREDITS",
+                "reasons": [
+                    "Credit balance is 0 for this workspace. Please top up credits to continue."
+                ],
+                "cited_clauses": [],
+                "latency_ms": 0.0,
+            },
+            "audit_id": None,
+            "dispute_draft": None,
+            "human_decision": None,
+            "reviewer_note": None,
+            "batch_id": batch_id,
+            "org_id": clean_org,
+            "thread_id": tid,
+            "trace_steps": [],
+            "telemetry": {},
+            "node_timings": {},
+            "credit_exhausted": True,
+        }
+
     started_at = time.perf_counter()
     initial_state: InvoiceGraphState = {
         "input_mode": "file" if file_bytes is not None else "text",

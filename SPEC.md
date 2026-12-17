@@ -258,3 +258,26 @@ Every invoice receives **exactly one** final decision along with clear, human-re
    - If native Streamlit OIDC `[auth]` is configured in `st.secrets`, support `st.login()` / `st.logout()` and derive a normalized `org_id` from `st.user` (e.g., email domain or user identifier).
    - If `[auth]` is unset, provide a friction-free sidebar workspace switcher defaulting to **Public Demo Workspace (`default_org`)** alongside a **Private Workspace ID** input (sanitized to lowercase `[a-z0-9_-]`) so visitors on the public URL can test immediately without hitting a login wall while still testing isolated workspaces.
    - Display the active Workspace / Organization badge in the sidebar, pass `org_id` across all four UI tabs, and ensure `"Load Demo Records"` and `"Load Sample Contracts"` seed only the currently active `org_id`.
+
+---
+
+## 16. Persistent Credit Ledger & Usage-Based Billing Export
+
+1. **Non-Destructive Multi-Tenant Credit Schema (`db.py`):**
+   - `org_credits`: `org_id` (`TEXT PRIMARY KEY`), `balance` (`INTEGER NOT NULL CHECK (balance >= 0)`), `trial_granted_at` (`TEXT NOT NULL`), `updated_at` (`TEXT NOT NULL`).
+   - `credit_ledger` (append-only): `id` (`SERIAL PRIMARY KEY` / `INTEGER PRIMARY KEY AUTOINCREMENT`), `org_id` (`TEXT NOT NULL`), `audit_id` (`INTEGER`), `delta` (`INTEGER NOT NULL`), `balance_after` (`INTEGER NOT NULL`), `reason` (`TEXT NOT NULL`), `unit_price_usd` (`DOUBLE PRECISION` / `REAL`), `created_at` (`TEXT NOT NULL`), with `UNIQUE(org_id, audit_id, reason)` for idempotency.
+   - All migrations are non-destructive (`CREATE TABLE IF NOT EXISTS ...`) so existing `audit_log` and `contract_chunks` records stay intact.
+   - Auto-grant **25 starter trial credits** idempotently to each new or existing `org_id` on initialization (without ever double-granting when `audit_id` is `NULL`).
+   - Define configurable `DEFAULT_PRICE_PER_VERIFIED_INVOICE_USD` (`0.05`, overridable via `PRICE_PER_VERIFIED_INVOICE_USD` environment variable) for billing statement pricing and gross-margin context.
+
+2. **Pre-Flight Check, Atomic Debit & Idempotency Rules (`db.py` + `graph_pipeline.py` + `mcp_server.py`):**
+   - Run a pre-flight credit balance check in `run_triage_graph(...)` before calling Gemini extraction; if `balance == 0`, return/block cleanly without invoking the Gemini API.
+   - Deduct **1 credit** (`delta = -1`) strictly on completed verified work: `AUTO_APPROVE` (inside `deterministic_audit`) and `HUMAN_APPROVED` (inside `resume_human_review`, plus Tab 2 and MCP approval paths). Keep `REJECT` and `HUMAN_REJECTED` at **0 credits**.
+   - Use an atomic conditional `UPDATE org_credits SET balance = balance - 1, updated_at = ... WHERE org_id = ... AND balance >= 1 RETURNING balance` rather than read-then-write.
+   - Enforce idempotency in both PostgreSQL (`ON CONFLICT (org_id, audit_id, reason) DO NOTHING`) and SQLite (`INSERT OR IGNORE`) inside a short atomic transaction so replaying the same `(org_id, audit_id, reason)` never double-debits `balance`, and ensure no DB transaction is held open across LangGraph human-review interrupts.
+   - Expose read-only `get_org_credit_balance(org_id: str = "default_org")` in `mcp_server.py`.
+
+3. **Billing Statement CSV & UI Contract (`db.py` + `app.py`):**
+   - Export `org_id`-scoped Billing Statement CSV with exact columns: `ledger_id`, `org_id`, `audit_id`, `invoice_number`, `vendor_name`, `final_status`, `reason`, `delta`, `balance_after`, `unit_price_usd`, `estimated_llm_cost_usd`, `gross_margin_usd`, `created_at`.
+   - Display sidebar **Credits Remaining** badge for the active `org_id`, Tab 1 exhaustion banner when `balance == 0`, and Tab 3 **Credit Ledger** table, **Gross Margin** preview (billed unit price vs. logged Gemini token cost), and **Download Billing Statement CSV** button.
+   - Provide core `db.py` helpers: `ensure_org_credits`, `get_credit_balance`, `charge_verified_invoice_credit`, `grant_org_credits`, `get_credit_ledger`, and `build_billing_statement_csv`.
