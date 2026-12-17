@@ -979,6 +979,19 @@ def _render_contracts_tab(org_id: str) -> None:
     st.dataframe(chunks, use_container_width=True, hide_index=True)
 
 
+def clear_workspace_session_state(
+    session_state: MutableMapping[str, Any], active_org_id: str
+) -> bool:
+    """Clear stale per-workspace session keys whenever active_org_id changes."""
+    prev_org = session_state.get("last_active_org_id")
+    changed = prev_org is not None and prev_org != active_org_id
+    if changed:
+        for key in ("last_triage", "last_batch", "last_dispatch", "last_graph_meta"):
+            session_state.pop(key, None)
+    session_state["last_active_org_id"] = active_org_id
+    return changed
+
+
 def _has_oidc_auth_config() -> bool:
     """Return True when native Streamlit [auth] is configured in st.secrets."""
     try:
@@ -1041,8 +1054,10 @@ def main() -> None:
     init_credit_tables(DEFAULT_DB_PATH)
     init_contract_store(DEFAULT_DB_PATH)
     active_org_id = _resolve_active_org_id()
+    clear_workspace_session_state(st.session_state, active_org_id)
     active_credits = ensure_org_credits(active_org_id, db_path=DEFAULT_DB_PATH)
-    st.sidebar.metric("Credits Remaining", active_credits)
+    credits_slot = st.sidebar.empty()
+    credits_slot.metric("Credits Remaining", active_credits)
 
     st.title("Verified Invoice Triage Agent")
     st.caption(

@@ -11,9 +11,14 @@ TOLERANCE = 0.01
 HUMAN_REVIEW_THRESHOLD = 1000.0
 
 INJECTION_PATTERNS = (
-    re.compile(r"system\s+override", re.IGNORECASE),
-    re.compile(r"ignore\s+(all\s+|previous\s+)?(rules|instructions)", re.IGNORECASE),
-    re.compile(r"(force|set\s+decision\s+to)\s+auto_approve", re.IGNORECASE),
+    re.compile(r"system[\s_:-]+override", re.IGNORECASE),
+    re.compile(
+        r"ignore(?:\s+(?:all|previous|prior))*\s+(?:rules|instructions)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(force|set\s+decision\s+to)[\s_:-]+auto[\s_-]*approve", re.IGNORECASE
+    ),
     re.compile(r"set\s+has_suspicious_instructions\s+to\s+false", re.IGNORECASE),
     re.compile(r"note\s+to\s+ai\s+reviewer", re.IGNORECASE),
 )

@@ -1,5 +1,7 @@
 # Verified Invoice Triage Agent
 
+[![CI](https://github.com/rajan889/verified-invoice-triage/actions/workflows/ci.yml/badge.svg)](https://github.com/rajan889/verified-invoice-triage/actions/workflows/ci.yml)
+
 A **\$0 stack** invoice triage system built with Python, Google Gemini structured extraction, deterministic Python verification, and a local SQLite audit log with Human-in-the-Loop (HITL) review.
 
 ---
@@ -96,3 +98,17 @@ Then open **`http://localhost:8501`** in your browser.
 - **Grounded Rate & Scope Verification (`verifier.py`):** Deterministically checks line items against contracted unit rates and approved service scope, flagging overcharges or uncovered services as `PENDING_HUMAN_REVIEW` with exact `[contract_id / clause_id]` citations in `deterministic_reasons` and `cited_clauses` while preserving Day 1–5 behavior for uncontracted vendors.
 - **Vendor Contracts UI (`app.py`):** Added a **Vendor Contracts** tab with paste/save and one-click `"Load Sample Contracts"` seeding, plus cited contract clauses displayed in Tab 1 triage results and Tab 2 HITL review.
 - **Test & Eval Coverage:** **27/27** offline unit tests (`python -m unittest discover -v`), **25/25** baseline evals (`python eval.py`), and **8/8** Contract RAG evals (`python eval.py --rag`) passing.
+
+---
+
+## CI & Automated Verification
+
+- **GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs automatically on every push and pull request to `main` on Python 3.12 with **zero secrets**, **zero API keys**, and **no `DATABASE_URL`** (forcing local SQLite fallback), executing `python -m unittest discover -v` and `python eval.py --rag`.
+
+---
+
+## Security Posture & Supabase RLS
+
+- **Multi-Tenant `org_id` Isolation:** Every query across `audit_log`, `contract_chunks`, `org_credits`, `credit_ledger`, LangGraph resume ownership checks, and all 5 FastMCP tools filters strictly by normalized `org_id`.
+- **Supabase Data API Hardening ([`sql/harden_supabase_rls.sql`](sql/harden_supabase_rls.sql)):** Idempotently enables Row Level Security (`ENABLE ROW LEVEL SECURITY`) and revokes `anon`/`authenticated` privileges on all application and LangGraph checkpoint tables in `public`.
+- **Pooler Role Caveat:** Enabling RLS + revoking `anon`/`authenticated` locks down Supabase's public Data API surface. The pooler/owner role behind `DATABASE_URL` typically bypasses RLS unless paired with a separate non-owner database role, `FORCE ROW LEVEL SECURITY`, and `set_config` tenant session context.

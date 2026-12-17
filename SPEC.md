@@ -281,3 +281,25 @@ Every invoice receives **exactly one** final decision along with clear, human-re
    - Export `org_id`-scoped Billing Statement CSV with exact columns: `ledger_id`, `org_id`, `audit_id`, `invoice_number`, `vendor_name`, `final_status`, `reason`, `delta`, `balance_after`, `unit_price_usd`, `estimated_llm_cost_usd`, `gross_margin_usd`, `created_at`.
    - Display sidebar **Credits Remaining** badge for the active `org_id`, Tab 1 exhaustion banner when `balance == 0`, and Tab 3 **Credit Ledger** table, **Gross Margin** preview (billed unit price vs. logged Gemini token cost), and **Download Billing Statement CSV** button.
    - Provide core `db.py` helpers: `ensure_org_credits`, `get_credit_balance`, `charge_verified_invoice_credit`, `grant_org_credits`, `get_credit_ledger`, and `build_billing_statement_csv`.
+
+---
+
+## 17. Security Hardening, Red-Teaming & CI Gate
+
+1. **Non-Destructive Supabase RLS Hardening (`sql/harden_supabase_rls.sql`):**
+   - Idempotent, re-runnable SQL script enabling Row Level Security (`ALTER TABLE ... ENABLE ROW LEVEL SECURITY`) and revoking unused `anon` and `authenticated` Data API privileges on `public.audit_log`, `public.contract_chunks`, `public.org_credits`, `public.credit_ledger`, and LangGraph checkpoint tables (`public.checkpoints`, `public.checkpoint_blobs`, `public.checkpoint_writes`, `public.checkpoint_migrations`) checked safely via `to_regclass(...)`.
+   - Hardens Supabase's public Data API surface (`anon`/`authenticated`), while noting that the pooler/owner role behind `DATABASE_URL` bypasses RLS unless paired with a separate non-owner role + `FORCE ROW LEVEL SECURITY` + `set_config` tenant session context.
+   - Zero `DROP TABLE`, zero truncation, and zero disruption to existing `default_org` / `acme-team` data or Streamlit Cloud pooler connectivity.
+
+2. **Offline Adversarial Red-Team Suite (`test_section17.py`):**
+   - Cross-tenant ID guessing tests across `db.py`, `rag_store.py`, `graph_pipeline.py` (`resume_human_review`), and all 5 `mcp_server.py` tools.
+   - Credit-ledger replay, conflict-rollback safety, and 0-balance pre-flight blocking tests.
+   - Indirect/obfuscated prompt-injection evasion variants against `verifier.py`.
+   - LangGraph `recursion_limit` enforcement tests.
+
+3. **GitHub Actions CI Workflow (`.github/workflows/ci.yml`) & `README.md`:**
+   - Free Python CI workflow on pushes and pull requests to `main`, running `python -m unittest discover -v` and `python eval.py --rag` in SQLite fallback mode with zero secrets, API keys, or `DATABASE_URL`.
+   - Update `README.md` with the CI status badge, CI overview, and Supabase RLS / multi-tenant security posture note.
+
+4. **Sidebar Org-Switch State Reset & Flicker Fix (`app.py`):**
+   - Resolve active `org_id` deterministically before rendering the sidebar `Credits Remaining` badge (using a clean single-slot `st.empty()` placeholder), and clear stale per-workspace session state keys (`last_triage`, `last_batch`, `last_dispatch`, `last_graph_meta`) whenever `org_id` changes.
