@@ -101,6 +101,14 @@ Then open **`http://localhost:8501`** in your browser.
 
 ---
 
+## Day 14: Self-Service PDF/TXT Vendor Contract Ingestion
+
+- **PDF/TXT Contract Upload (`extractor.py` + `.streamlit/config.toml`):** Tab 4 (`Vendor Contracts`) supports uploading `.pdf` and `.txt` vendor contracts up to `10 MB` (`[server] maxUploadSize = 10` plus Python-side size/MIME/UTF-8 validation), reusing `google-genai` `types.Part.from_bytes` with zero heavy OCR/ML dependencies.
+- **Prompt-Injection Screening & Editable Preview (`app.py` + `verifier.py`):** `.txt` uploads are screened with `detect_prompt_injection(...)` before Gemini is called, extracted clauses are screened again and populated into an editable preview (`Vendor Name`, `Contract ID`, and numbered clauses), and clicking `"Save Clauses to Contract RAG"` ingests strictly under the active `org_id` without debiting invoice credits.
+- **Workspace-Switch State Reset:** Switching workspaces in the sidebar immediately clears stale Tab 4 contract preview state alongside Tab 1/Tab 2 session keys.
+
+---
+
 ## CI & Automated Verification
 
 - **GitHub Actions CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Runs automatically on every push and pull request to `main` on Python 3.12 with **zero secrets**, **zero API keys**, and **no `DATABASE_URL`** (forcing local SQLite fallback), executing `python -m unittest discover -v` and `python eval.py --rag`.

@@ -36,6 +36,7 @@ from db import (
 )
 from extractor import (
     InvoiceExtraction,
+    extract_contract_clauses_from_bytes,
     extract_invoice,
     extract_invoice_from_bytes,
 )
@@ -47,7 +48,7 @@ from rag_store import (
     list_contract_chunks,
     seed_sample_contracts,
 )
-from verifier import VerificationResult
+from verifier import VerificationResult, detect_prompt_injection
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024  # 10 MB
 MAX_BATCH_FILES = 5
@@ -937,6 +938,113 @@ def _render_contracts_tab(org_id: str) -> None:
             st.info(f"Sample vendor contracts are already loaded for '{org_id}'.")
         st.rerun()
 
+    st.markdown("**Upload Contract (PDF/TXT)**")
+    contract_file = st.file_uploader(
+        "Upload Vendor Contract (.pdf or .txt, max 10 MB)",
+        type=["pdf", "txt"],
+        max_upload_size=10,
+        key="contract_upload_widget",
+        help="Extracts vendor rate clauses for preview and editing before saving to Contract RAG. Does not debit invoice credits.",
+    )
+    if st.button("Extract Contract Clauses", key="extract_contract_btn"):
+        if contract_file is None:
+            st.warning("Please upload a .pdf or .txt contract file first.")
+        else:
+            file_bytes = contract_file.getvalue()
+            if len(file_bytes) > MAX_UPLOAD_BYTES:
+                st.warning("Uploaded contract file exceeds the 10 MB limit.")
+            else:
+                _ensure_runtime_config()
+                try:
+                    with st.spinner("Extracting contract clauses..."):
+                        extracted_contract, contract_telemetry = (
+                            extract_contract_clauses_from_bytes(
+                                file_bytes=file_bytes,
+                                file_name=contract_file.name,
+                                mime_type=getattr(contract_file, "type", None),
+                            )
+                        )
+                    st.session_state["contract_preview_vendor"] = (
+                        extracted_contract.vendor_name or ""
+                    )
+                    st.session_state["contract_preview_id"] = (
+                        extracted_contract.contract_id or ""
+                    )
+                    st.session_state["contract_preview_clauses"] = "\n".join(
+                        f"{c.clause_id}: {c.clause_text}"
+                        for c in extracted_contract.clauses
+                    )
+                    st.session_state["contract_preview_file"] = contract_file.name
+                    st.session_state["contract_preview_telemetry"] = contract_telemetry
+                    st.success(
+                        f"Extracted {len(extracted_contract.clauses)} clause(s) from {contract_file.name}. Review below before saving."
+                    )
+                except Exception as exc:
+                    st.error(f"Contract extraction failed: {exc}")
+
+    if st.session_state.get("contract_preview_clauses"):
+        t_meta = st.session_state.get("contract_preview_telemetry") or {}
+        if t_meta:
+            st.caption(
+                f"Previewing `{st.session_state.get('contract_preview_file', '')}` | "
+                f"Model: `{t_meta.get('model_used', 'unknown')}` | "
+                f"Tokens: {t_meta.get('total_tokens', 0)} | "
+                f"Est. Cost: ${float(t_meta.get('estimated_cost_usd', 0.0)):.6f}"
+            )
+        p1, p2 = st.columns(2)
+        preview_vendor = p1.text_input(
+            "Extracted Vendor Name", key="contract_preview_vendor"
+        )
+        preview_id = p2.text_input(
+            "Extracted Contract ID", key="contract_preview_id"
+        )
+        preview_clauses = st.text_area(
+            "Extracted Clauses (editable, one per line)",
+            key="contract_preview_clauses",
+            height=160,
+        )
+        if st.button(
+            "Save Clauses to Contract RAG",
+            type="primary",
+            key="save_extracted_clauses_btn",
+        ):
+            if (
+                not preview_vendor.strip()
+                or not preview_id.strip()
+                or not preview_clauses.strip()
+            ):
+                st.warning(
+                    "Please enter Vendor Name, Contract ID, and at least one clause."
+                )
+            else:
+                injection_hit = (
+                    detect_prompt_injection(preview_vendor)
+                    or detect_prompt_injection(preview_id)
+                    or detect_prompt_injection(preview_clauses)
+                )
+                if injection_hit:
+                    st.error(f"Save blocked: {injection_hit}")
+                else:
+                    saved_count = ingest_contract(
+                        vendor_name=preview_vendor,
+                        contract_id=preview_id,
+                        contract_text=preview_clauses,
+                        org_id=org_id,
+                        db_path=DEFAULT_DB_PATH,
+                    )
+                    for key in (
+                        "contract_preview_vendor",
+                        "contract_preview_id",
+                        "contract_preview_clauses",
+                        "contract_preview_file",
+                        "contract_preview_telemetry",
+                    ):
+                        st.session_state.pop(key, None)
+                    st.success(
+                        f"Saved {saved_count} clause(s) for {preview_vendor.strip().upper()} in '{org_id}'."
+                    )
+                    st.rerun()
+
     with st.form("add_contract_form", clear_on_submit=True):
         c1, c2 = st.columns(2)
         vendor_name = c1.text_input(
@@ -986,7 +1094,17 @@ def clear_workspace_session_state(
     prev_org = session_state.get("last_active_org_id")
     changed = prev_org is not None and prev_org != active_org_id
     if changed:
-        for key in ("last_triage", "last_batch", "last_dispatch", "last_graph_meta"):
+        for key in (
+            "last_triage",
+            "last_batch",
+            "last_dispatch",
+            "last_graph_meta",
+            "contract_preview_vendor",
+            "contract_preview_id",
+            "contract_preview_clauses",
+            "contract_preview_file",
+            "contract_preview_telemetry",
+        ):
             session_state.pop(key, None)
     session_state["last_active_org_id"] = active_org_id
     return changed

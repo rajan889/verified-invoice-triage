@@ -303,3 +303,26 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 
 4. **Sidebar Org-Switch State Reset & Flicker Fix (`app.py`):**
    - Resolve active `org_id` deterministically before rendering the sidebar `Credits Remaining` badge (using a clean single-slot `st.empty()` placeholder), and clear stale per-workspace session state keys (`last_triage`, `last_batch`, `last_dispatch`, `last_graph_meta`) whenever `org_id` changes.
+
+---
+
+## 18. Self-Service PDF/TXT Vendor Contract Ingestion
+
+1. **Upload Validation & Limits (`extractor.py` + Streamlit config/UI):**
+   - Enforce a **10 MB** max file size (`MAX_UPLOAD_BYTES = 10 * 1024 * 1024`) validated in Python plus Streamlit upload limit via `.streamlit/config.toml` (`[server] maxUploadSize = 10`) and/or `max_upload_size=10` on `st.file_uploader` (matching Tab 1's 10 MB limit without breaking Tab 1).
+   - Restrict uploads strictly to `.pdf` and `.txt` extensions with MIME-type validation (`application/pdf`, `text/plain`) and non-empty byte checks.
+   - Zero heavy OCR/ML libraries added to `requirements.txt`; reuse `google-genai` `types.Part.from_bytes` for native PDF ingestion.
+
+2. **Structured Clause Extraction & Injection Screening (`extractor.py` + `verifier.py`):**
+   - Define `extract_contract_clauses_from_bytes(...)` returning a Pydantic structured schema (`ContractExtraction`: `vendor_name`, `contract_id`, and `clauses` as a list of `{clause_id, clause_text}`), plus reused model/token/cost telemetry.
+   - For `.txt` uploads: decode UTF-8 safely (failing cleanly on decode errors) and screen raw text with `detect_prompt_injection` before calling Gemini or allowing ingestion.
+   - Also screen extracted clause text (from both PDF and TXT) against `detect_prompt_injection` before saving into RAG, and fail cleanly on empty/malformed responses without corrupting `contract_chunks`.
+   - Contract upload does NOT debit per-verified-invoice credits (credits remain strictly tied to `AUTO_APPROVE` / `HUMAN_APPROVED` invoice runs).
+
+3. **Tab 4 Preview/Edit & Multi-Tenant Ingestion (`rag_store.py` + `app.py`):**
+   - Add an **Upload Contract (PDF/TXT)** workflow in Tab 4 (`Vendor Contracts`) with: (a) an extraction step that populates an editable clause preview (vendor name, contract ID, and numbered clauses), and (b) an explicit **`Save Clauses to Contract RAG`** button that ingests strictly under the active `org_id` via `ingest_contract(...)`.
+   - Register all new Tab 4 preview session-state keys inside `clear_workspace_session_state(...)` so switching workspaces clears Org A's contract preview immediately.
+
+4. **Tests, README & CI (`test_section18.py`, `README.md`):**
+   - Offline tests covering: (a) 10 MB rejection and unsupported extension/MIME blocking, (b) structured clause parsing from mocked extraction output, (c) plain-text prompt-injection blocking on `.txt` contracts, (d) `org_id`-isolated ingestion into `contract_chunks` (Org A invisible to Org B), and (e) empty/malformed responses failing cleanly without corrupting `contract_chunks`.
+   - Document Day 14 self-service PDF/TXT upload in `README.md`, keep `.env`, `audit.db`, and `samples/` ignored, preserve all 56 existing unit tests + 8/8 Contract RAG evals + Supabase RLS posture, and run secret-free CI cleanly.
