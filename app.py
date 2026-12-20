@@ -5,7 +5,7 @@ import io
 import json
 import os
 import uuid
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -927,8 +927,35 @@ def _render_ledger_tab(org_id: str) -> None:
     st.dataframe(filtered, use_container_width=True, hide_index=True)
 
 
+def get_contract_uploader_key(
+    session_state: MutableMapping[str, Any], org_id: str
+) -> str:
+    """Return an org-scoped, nonce-versioned widget key for Tab 4 contract upload."""
+    clean_org = normalize_org_id(org_id)
+    nonces = session_state.get("contract_upload_nonces")
+    nonce = int(nonces.get(clean_org, 0)) if isinstance(nonces, Mapping) else 0
+    return f"contract_upload_{clean_org}_{nonce}"
+
+
+def bump_contract_uploader_nonce(
+    session_state: MutableMapping[str, Any], org_id: str
+) -> int:
+    """Increment the per-org Tab 4 uploader nonce so the widget resets after save."""
+    clean_org = normalize_org_id(org_id)
+    nonces = session_state.get("contract_upload_nonces")
+    if not isinstance(nonces, dict):
+        nonces = dict(nonces) if isinstance(nonces, Mapping) else {}
+    next_nonce = int(nonces.get(clean_org, 0)) + 1
+    nonces[clean_org] = next_nonce
+    session_state["contract_upload_nonces"] = nonces
+    return next_nonce
+
+
 def _render_contracts_tab(org_id: str) -> None:
     st.subheader("Vendor Contracts (RAG Knowledge Store)")
+    flash_msg = st.session_state.pop("contract_save_success", None)
+    if flash_msg:
+        st.success(flash_msg)
 
     if st.button("Load Sample Contracts"):
         inserted = seed_sample_contracts(org_id=org_id, db_path=DEFAULT_DB_PATH)
@@ -943,7 +970,7 @@ def _render_contracts_tab(org_id: str) -> None:
         "Upload Vendor Contract (.pdf or .txt, max 10 MB)",
         type=["pdf", "txt"],
         max_upload_size=10,
-        key="contract_upload_widget",
+        key=get_contract_uploader_key(st.session_state, org_id),
         help="Extracts vendor rate clauses for preview and editing before saving to Contract RAG. Does not debit invoice credits.",
     )
     if st.button("Extract Contract Clauses", key="extract_contract_btn"):
@@ -1040,7 +1067,8 @@ def _render_contracts_tab(org_id: str) -> None:
                         "contract_preview_telemetry",
                     ):
                         st.session_state.pop(key, None)
-                    st.success(
+                    bump_contract_uploader_nonce(st.session_state, org_id)
+                    st.session_state["contract_save_success"] = (
                         f"Saved {saved_count} clause(s) for {preview_vendor.strip().upper()} in '{org_id}'."
                     )
                     st.rerun()
@@ -1104,6 +1132,7 @@ def clear_workspace_session_state(
             "contract_preview_clauses",
             "contract_preview_file",
             "contract_preview_telemetry",
+            "contract_save_success",
         ):
             session_state.pop(key, None)
     session_state["last_active_org_id"] = active_org_id

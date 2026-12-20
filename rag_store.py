@@ -93,6 +93,31 @@ def init_contract_store(db_path: Path | str = DEFAULT_DB_PATH) -> None:
         conn.execute(
             "UPDATE contract_chunks SET org_id = 'default_org' WHERE org_id IS NULL"
         )
+        if not pg_mode:
+            conn.execute(
+                """
+                DELETE FROM contract_chunks
+                WHERE id IN (
+                    SELECT id
+                    FROM (
+                        SELECT
+                            id,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY org_id, contract_id, clause_id
+                                ORDER BY created_at DESC, id DESC
+                            ) AS rn
+                        FROM contract_chunks
+                    )
+                    WHERE rn > 1
+                )
+                """
+            )
+        conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_chunks_org_contract_clause
+            ON contract_chunks (org_id, contract_id, clause_id)
+            """
+        )
 
 
 def _tokenize(text: str) -> set[str]:
@@ -179,19 +204,24 @@ def ingest_contract(
         return 0
 
     clean_org = normalize_org_id(org_id)
+    clean_contract_id = contract_id.strip()
     created_at = datetime.now(timezone.utc).isoformat()
     ph = sql_placeholder(db_path)
-    inserted = 0
-    with open_connection(db_path) as conn:
-        for idx, line in enumerate(lines, start=1):
-            match = re.match(r"^(CL-\d+)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
-            if match:
-                clause_id = match.group(1).upper()
-                chunk_text = match.group(2).strip()
-            else:
-                clause_id = f"CL-{idx:02d}"
-                chunk_text = line
 
+    deduped_clauses: dict[tuple[str, str, str], str] = {}
+    for idx, line in enumerate(lines, start=1):
+        match = re.match(r"^(CL-\d+)\s*[:\-]\s*(.+)$", line, re.IGNORECASE)
+        if match:
+            clause_id = match.group(1).strip().upper()
+            chunk_text = match.group(2).strip()
+        else:
+            clause_id = f"CL-{idx:02d}"
+            chunk_text = line
+        deduped_clauses[(clean_org, clean_contract_id, clause_id)] = chunk_text
+
+    upserted = 0
+    with open_connection(db_path) as conn:
+        for (row_org, row_contract_id, clause_id), chunk_text in deduped_clauses.items():
             embedding = generate_embedding(chunk_text)
             conn.execute(
                 f"""
@@ -199,19 +229,24 @@ def ingest_contract(
                     vendor_name, contract_id, clause_id, chunk_text, embedding_json, created_at, org_id
                 )
                 VALUES ({ph}, {ph}, {ph}, {ph}, {ph}, {ph}, {ph})
+                ON CONFLICT (org_id, contract_id, clause_id) DO UPDATE SET
+                    vendor_name = EXCLUDED.vendor_name,
+                    chunk_text = EXCLUDED.chunk_text,
+                    embedding_json = EXCLUDED.embedding_json,
+                    created_at = EXCLUDED.created_at
                 """,
                 (
                     norm_vendor,
-                    contract_id.strip(),
+                    row_contract_id,
                     clause_id,
                     chunk_text,
                     json.dumps(embedding),
                     created_at,
-                    clean_org,
+                    row_org,
                 ),
             )
-            inserted += 1
-    return inserted
+            upserted += 1
+    return upserted
 
 
 def has_vendor_contract(

@@ -326,3 +326,26 @@ Every invoice receives **exactly one** final decision along with clear, human-re
 4. **Tests, README & CI (`test_section18.py`, `README.md`):**
    - Offline tests covering: (a) 10 MB rejection and unsupported extension/MIME blocking, (b) structured clause parsing from mocked extraction output, (c) plain-text prompt-injection blocking on `.txt` contracts, (d) `org_id`-isolated ingestion into `contract_chunks` (Org A invisible to Org B), and (e) empty/malformed responses failing cleanly without corrupting `contract_chunks`.
    - Document Day 14 self-service PDF/TXT upload in `README.md`, keep `.env`, `audit.db`, and `samples/` ignored, preserve all 56 existing unit tests + 8/8 Contract RAG evals + Supabase RLS posture, and run secret-free CI cleanly.
+
+---
+
+## 19. Contract Clause Upsert Idempotency & Uploader Reset
+
+1. **Normalization & Uniqueness Constraint (`rag_store.py` + PostgreSQL/SQLite):**
+   - Normalize `(org_id, contract_id, clause_id)` consistently before deduplicating and persisting: `org_id` via `normalize_org_id(org_id)` (trimmed, lowercase `[a-z0-9_-]`), `contract_id` via `.strip()`, and `clause_id` via `.strip().upper()` (alongside `vendor_name` via `normalize_vendor_name`).
+   - Enforce uniqueness on `(org_id, contract_id, clause_id)` via `CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_chunks_org_contract_clause ON contract_chunks (org_id, contract_id, clause_id)` in both PostgreSQL and SQLite so each organization can store its own contract clauses independently without duplicate rows on re-save or double-click.
+
+2. **Idempotent Upsert & In-Batch Deduplication (`rag_store.py`):**
+   - Deduplicate parsed clauses in Python on `(org_id, contract_id, clause_id)` keeping the **last occurrence** before writing, so multi-row or sequential upserts cannot collide on duplicate keys inside a single ingest batch.
+   - Use `ON CONFLICT (org_id, contract_id, clause_id) DO UPDATE` in both PostgreSQL and SQLite paths, updating `vendor_name = EXCLUDED.vendor_name`, `chunk_text = EXCLUDED.chunk_text`, `embedding_json = EXCLUDED.embedding_json`, and `created_at = EXCLUDED.created_at`.
+
+3. **Non-Destructive Deduplication Migrations:**
+   - **Live Supabase (`sql/dedupe_contract_chunks.sql`):** Idempotent script containing (a) a `SELECT` preview of duplicate `(org_id, contract_id, clause_id)` groups, (b) a `DELETE` keeping only the newest row per group (deterministic tie-breaker ordering by `created_at DESC, id DESC`), and (c) `CREATE UNIQUE INDEX IF NOT EXISTS idx_contract_chunks_org_contract_clause ON public.contract_chunks (org_id, contract_id, clause_id)`. Does NOT drop tables or alter/remove Supabase RLS settings.
+   - **SQLite startup migration (`rag_store.init_contract_store`):** Deduplicate any pre-existing legacy duplicate `(org_id, contract_id, clause_id)` rows (keeping only the newest row via `created_at DESC, id DESC` / `NOT IN` newest per group) **before** running `CREATE UNIQUE INDEX IF NOT EXISTS`.
+
+4. **Org-Scoped Tab 4 File Uploader Reset (`app.py`):**
+   - Add `get_contract_uploader_key(session_state, org_id)` returning `f"contract_upload_{normalize_org_id(org_id)}_{nonce}"` where `nonce` is stored per-org in `session_state["contract_upload_nonces"]` (and `bump_contract_uploader_nonce(session_state, org_id)` increments it after a successful save to Contract RAG), so switching workspaces immediately clears any attached PDF/TXT and saving resets the uploader cleanly.
+   - `clear_workspace_session_state(...)` continues clearing all Tab 4 preview keys (`contract_preview_vendor`, `contract_preview_id`, `contract_preview_clauses`, `contract_preview_file`, `contract_preview_telemetry`) on org switch without needing to wipe `contract_upload_nonces`, because the widget key already embeds `org_id`.
+
+5. **Offline Unit Tests (`test_section19.py`):**
+   - Cover: (a) saving the same `(org_id, contract_id, clause_id)` twice leaves 1 row and updates `chunk_text`/`embedding_json` cleanly, (b) two clauses with the same `clause_id` in a single ingest batch deduplicate (keeping the last occurrence) without error, (c) Org A and Org B can each hold their own `MSA-01` / `CL-01` independently, (d) a legacy SQLite DB with pre-existing duplicate clauses migrates cleanly keeping the newest row, and (e) `get_contract_uploader_key` changes across `org_id` switches and post-save resets.
